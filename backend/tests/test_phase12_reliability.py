@@ -491,3 +491,82 @@ def test_ai_auditor_recognizes_peer_and_optional_js_dependencies(tmp_path: Path)
     assert not any("'react'" in t for t in undeclared_titles)
     assert not any("'react-dom'" in t for t in undeclared_titles)
     assert any("'definitely-fake-pkg-xyz'" in t for t in undeclared_titles)
+
+
+def test_llm_findings_tag_provenance_cap_confidence_and_filter_env_tokens() -> None:
+    from app.agents.ai_auditor_agent import _validate_llm_findings
+    from app.agents.security_agent import SecurityReviewAgent
+
+    ts_source = (
+        "const pat = process.env.GITHUB_PAT;\n"
+        "if (!pat) return res.status(401).json({ error: 'missing' });\n"
+        "await axios.post('https://api.github.com/graphql', { query }, {\n"
+        "  headers: { Authorization: `bearer ${pat}` }\n"
+        "});\n"
+        "await axios.get('https://example.com', {\n"
+        "  headers: { 'Content-Type': 'application/json' }\n"
+        "});\n"
+        "app.get('/admin', (req, res) => res.json({ users: db.users }));\n"
+    )
+    llm_payload = {
+        "findings": [
+            # 1. False positive: pat comes from process.env.GITHUB_PAT -> dropped
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 4,
+                "line_end": 4,
+                "category": "SECURITY",
+                "severity": "CRITICAL",
+                "confidence": 1.0,
+                "title": "Insecure API Token Usage",
+                "description": "Token sent in request header.",
+                "evidence": "Authorization: `bearer ${pat}`",
+            },
+            # 2. Hallucinated header on Content-Type line -> dropped
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 7,
+                "line_end": 7,
+                "category": "SECURITY",
+                "severity": "CRITICAL",
+                "confidence": 1.0,
+                "title": "Insecure API Token Usage",
+                "description": "Header exposes token.",
+                "evidence": "Authorization: 'Content-Type': 'application/json'",
+            },
+            # 3. Genuine contextual security finding -> kept, tagged AI_LLM_REVIEW, capped <= 0.72
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 9,
+                "line_end": 9,
+                "category": "SECURITY",
+                "severity": "HIGH",
+                "confidence": 1.0,
+                "title": "Missing authentication middleware on /admin",
+                "description": "Admin route returns all users without auth check.",
+                "evidence": "app.get('/admin', ...)",
+            },
+        ]
+    }
+    raw = _validate_llm_findings(llm_payload, "backend/src/index.ts", 9, source_text=ts_source)
+    assert len(raw) == 1
+    assert raw[0].detection_sources == ["AI_LLM_REVIEW"]
+    assert raw[0].confidence <= 0.72
+
+    validated, _ = EvidenceValidator().validate(raw)
+    assert len(validated) == 1
+    assert validated[0].detection_sources == ["AI_LLM_REVIEW"]
+    assert validated[0].validation_decision != "CONFIRMED_DETERMINISTIC"
+
+    # Storage key-name constant must NOT be flagged as a hardcoded credential.
+    storage_js = (
+        "const ACCESS_TOKEN_KEY = 'portfolio_admin_access';\n"
+        "localStorage.setItem(ACCESS_TOKEN_KEY, tok);\n"
+    )
+    sec_findings = SecurityReviewAgent()._scan_secrets(storage_js, "auth.ts")
+    assert sec_findings == []
+
+    # Real hardcoded secret MUST still be flagged.
+    sample_hardcoded = "const API_SECRET = 's9K2mP8qR4tW7yZ1xC3vB5nN';\n"
+    sec_real = SecurityReviewAgent()._scan_secrets(sample_hardcoded, "config.ts")
+    assert len(sec_real) == 1

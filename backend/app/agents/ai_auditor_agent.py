@@ -236,7 +236,16 @@ class AICodeQualityAuditor:
                     total_usage.add(resp.usage)
                     llm_used = True
                     llm_files_reviewed += 1
-                    validated = _validate_llm_findings(resp.parsed_json, bundle.file_path, bundle.line_count)
+                    try:
+                        target_source = (repo_root / bundle.file_path).read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        target_source = ""
+                    validated = _validate_llm_findings(
+                        resp.parsed_json,
+                        bundle.file_path,
+                        bundle.line_count,
+                        source_text=target_source,
+                    )
                     findings.extend(validated)
                     llm_findings_count += len(validated)
                 except LLMClientError as exc:
@@ -825,17 +834,76 @@ def _build_python_target_map(context_map: RepositoryContextMap) -> dict[str, str
     return mapping
 
 
+_ENV_VAR_ASSIGN_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:process\.env|import\.meta\.env)\b"
+    r"|\b([A-Za-z_]\w*)\s*=\s*(?:os\.getenv\(|os\.environ(?:\.get\(|\[))"
+)
+_AUTH_VAR_RE = re.compile(r"\b(?:bearer|token|basic)\s+\$\{([A-Za-z_$][\w$]*)\}", re.IGNORECASE)
+_LLM_MAX_UNCORROBORATED_CONFIDENCE = 0.72
+_TOKEN_CLAIM_KEYWORDS = ("token", "secret", "credential", "api key", "apikey", "hardcoded", "authorization", "bearer")
+
+
+def _extract_env_sourced_vars(source_text: str) -> set[str]:
+    names: set[str] = set()
+    for m in _ENV_VAR_ASSIGN_RE.finditer(source_text):
+        name = m.group(1) or m.group(2)
+        if name:
+            names.add(name)
+    return names
+
+
+def _is_grounded_llm_security_false_positive(
+    title: str,
+    description: str,
+    evidence: str,
+    source_lines: list[str],
+    line_start: int,
+    line_end: int,
+    env_vars: set[str],
+) -> bool:
+    """Reject obvious LLM hallucinations on auth headers / env-loaded tokens."""
+    if not source_lines:
+        return False
+    combined = f"{title} {description} {evidence}".lower()
+    if not any(kw in combined for kw in _TOKEN_CLAIM_KEYWORDS):
+        return False
+
+    lo = max(0, line_start - 3)
+    hi = min(len(source_lines), line_end + 2)
+    window_text = "\n".join(source_lines[lo:hi])
+
+    # Hallucinated Authorization header where the actual lines contain no Authorization header or token variable.
+    if "authorization:" in evidence.lower() and "authorization" not in window_text.lower():
+        return True
+
+    # Token sent in `Authorization: Bearer ${var}` where `var` comes straight from process.env / os.getenv.
+    for match in _AUTH_VAR_RE.finditer(f"{window_text}\n{evidence}"):
+        var_name = match.group(1)
+        if var_name in env_vars:
+            return True
+
+    # Direct inline `process.env.X` / `os.getenv(...)` in the flagged window without a hardcoded literal claim.
+    return bool(
+        ("process.env." in window_text or "os.getenv(" in window_text or "os.environ" in window_text)
+        and "hardcod" in combined
+    )
+
+
 def _validate_llm_findings(
     parsed_json: dict | list | None,
     expected_file: str,
     max_lines: int,
+    source_text: str = "",
 ) -> list[FindingSchema]:
-    """Strictly validate LLM-returned JSON findings and reject hallucinated file/line references."""
+    """Strictly validate LLM-returned JSON findings, tag provenance, and reject hallucinated claims."""
     if not isinstance(parsed_json, dict):
         return []
     raw_list = parsed_json.get("findings")
     if not isinstance(raw_list, list):
         return []
+
+    source_lines = source_text.splitlines() if source_text else []
+    env_vars = _extract_env_sourced_vars(source_text) if source_text else set()
 
     validated: list[FindingSchema] = []
     valid_categories = {c.value for c in FindingCategory}
@@ -866,12 +934,25 @@ def _validate_llm_findings(
         sev_raw = str(item.get("severity") or "MEDIUM").upper()
         category = FindingCategory(cat_raw) if cat_raw in valid_categories else FindingCategory.AI_QUALITY
         severity = FindingSeverity(sev_raw) if sev_raw in valid_severities else FindingSeverity.MEDIUM
+        evidence = str(item.get("evidence") or "")[:400]
+
+        if category == FindingCategory.SECURITY and _is_grounded_llm_security_false_positive(
+            title=title,
+            description=description,
+            evidence=evidence,
+            source_lines=source_lines,
+            line_start=line_start,
+            line_end=line_end,
+            env_vars=env_vars,
+        ):
+            continue
 
         try:
-            confidence = float(item.get("confidence", 0.75))
+            confidence = float(item.get("confidence", 0.65))
         except (TypeError, ValueError):
-            confidence = 0.75
-        confidence = max(0.0, min(confidence, 1.0))
+            confidence = 0.65
+        # Cap uncorroborated LLM confidence so it is never presented as 100% deterministic certainty.
+        confidence = max(0.0, min(confidence, _LLM_MAX_UNCORROBORATED_CONFIDENCE))
 
         validated.append(
             FindingSchema(
@@ -884,9 +965,10 @@ def _validate_llm_findings(
                 title=title[:240],
                 description=description[:1500],
                 impact=str(item.get("impact") or "")[:600],
-                evidence=str(item.get("evidence") or "")[:400],
+                evidence=evidence,
                 recommendation=str(item.get("recommendation") or "")[:800],
                 auto_fix_available=bool(item.get("auto_fix_available", False)),
+                detection_sources=["AI_LLM_REVIEW"],
             )
         )
     return validated

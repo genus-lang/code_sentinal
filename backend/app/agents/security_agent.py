@@ -187,7 +187,22 @@ class SecurityReviewAgent:
                 if looks_like_placeholder(val):
                     continue
                 # Skip common non-secret env-var lookups or field-name strings like `password = "password"`.
-                if val.lower() == var_name.lower() or "getenv" in line.lower() or "environ" in line.lower():
+                low_line = line.lower()
+                if (
+                    val.lower() == var_name.lower()
+                    or "getenv" in low_line
+                    or "environ" in low_line
+                    or "process.env" in low_line
+                    or "import.meta.env" in low_line
+                ):
+                    continue
+                # Skip browser storage key names (e.g., `const ACCESS_TOKEN_KEY = 'portfolio_admin_access'`).
+                if (
+                    var_name.upper().endswith("_KEY")
+                    and re.fullmatch(r"[a-z][a-z0-9_.-]{2,48}", val)
+                    and ("localstorage" in source.lower() or "sessionstorage" in source.lower())
+                    and re.search(rf"(?:local|session)Storage\.(?:get|set|remove)Item\(\s*{re.escape(var_name)}\b", source)
+                ):
                     continue
                 # Skip schema/dict key descriptions with spaces (likely error messages).
                 if " " in val and len(val.split()) >= 3:
