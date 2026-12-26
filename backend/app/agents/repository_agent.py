@@ -177,8 +177,14 @@ def _parse_manifest(path: Path, rel_posix: str, kind: str) -> ManifestSummary:
     if kind == "package.json":
         try:
             data = json.loads(text)
-            summary.dependencies = sorted(data.get("dependencies", {}).keys())
-            summary.dev_dependencies = sorted(data.get("devDependencies", {}).keys())
+            deps = data.get("dependencies")
+            dev_deps = data.get("devDependencies")
+            peer_deps = data.get("peerDependencies")
+            opt_deps = data.get("optionalDependencies")
+            summary.dependencies = sorted(deps.keys()) if isinstance(deps, dict) else []
+            summary.dev_dependencies = sorted(dev_deps.keys()) if isinstance(dev_deps, dict) else []
+            summary.peer_dependencies = sorted(peer_deps.keys()) if isinstance(peer_deps, dict) else []
+            summary.optional_dependencies = sorted(opt_deps.keys()) if isinstance(opt_deps, dict) else []
             if data.get("name"):
                 summary.metadata["name"] = str(data["name"])
             if data.get("version"):

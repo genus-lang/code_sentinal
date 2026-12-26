@@ -456,3 +456,38 @@ def test_file_classifier_excludes_prompt_files_and_keeps_broken_code(tmp_path: P
     broken_info = next(f for f in ctx.files if f.path == "src/real_broken.tsx")
     assert broken_info.eligible_for_analysis is True
     assert len(broken_info.syntax_errors) >= 1
+
+
+def test_ai_auditor_recognizes_peer_and_optional_js_dependencies(tmp_path: Path) -> None:
+    import json
+
+    from app.agents.ai_auditor_agent import AICodeQualityAuditor
+
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "web",
+                "dependencies": {"clsx": "^2.0.0"},
+                "peerDependencies": {"react": "18.3.1", "react-dom": "18.3.1"},
+                "optionalDependencies": {"fsevents": "^2.3.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "frontend" / "App.tsx").write_text(
+        'import React from "react";\n'
+        'import { createRoot } from "react-dom/client";\n'
+        'import clsx from "clsx";\n'
+        'import missingPkg from "definitely-fake-pkg-xyz";\n'
+        "export const App = () => <div className={clsx('a')}>{String(Boolean(createRoot) && Boolean(missingPkg))}</div>;\n",
+        encoding="utf-8",
+    )
+
+    ctx = RepositoryUnderstandingAgent().analyze(tmp_path, "peer-dep-test")
+    findings, _, _ = AICodeQualityAuditor().analyze(tmp_path, ctx, use_llm=False)
+    undeclared_titles = [f.title for f in findings if "undeclared" in f.title.lower()]
+
+    assert not any("'react'" in t for t in undeclared_titles)
+    assert not any("'react-dom'" in t for t in undeclared_titles)
+    assert any("'definitely-fake-pkg-xyz'" in t for t in undeclared_titles)

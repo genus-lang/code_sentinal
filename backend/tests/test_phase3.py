@@ -290,9 +290,12 @@ def test_context_builder_and_llm_auditor_filtering(tmp_path: Path):
 
 
 def test_api_phase3_ai_auditing_and_explain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.core import llm_runtime as llm_runtime_mod
+
     monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "repos"))
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
     monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.setattr(llm_runtime_mod, "_PREFS_PATH", tmp_path / "llm_preferences.json")
     config_mod.get_settings.cache_clear()
 
     test_engine = create_engine(

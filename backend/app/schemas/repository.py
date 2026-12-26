@@ -75,6 +75,8 @@ class ManifestSummary(BaseModel):
     kind: str  # package.json | requirements.txt | pyproject.toml | Cargo.toml | go.mod | Dockerfile | ...
     dependencies: list[str] = Field(default_factory=list)
     dev_dependencies: list[str] = Field(default_factory=list)
+    peer_dependencies: list[str] = Field(default_factory=list)
+    optional_dependencies: list[str] = Field(default_factory=list)
     metadata: dict[str, str] = Field(default_factory=dict)
 
 

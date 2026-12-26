@@ -138,7 +138,9 @@ class AICodeQualityAuditor:
             _normalize_pkg(dep) for m in py_manifests for dep in (m.dependencies + m.dev_dependencies)
         }
         declared_js_pkgs = {
-            dep.lower() for m in js_manifests for dep in (m.dependencies + m.dev_dependencies)
+            dep.lower()
+            for m in js_manifests
+            for dep in (m.dependencies + m.dev_dependencies + m.peer_dependencies + m.optional_dependencies)
         }
 
         internal_py_roots = _collect_internal_python_roots(context_map)
@@ -458,10 +460,11 @@ class AICodeQualityAuditor:
                     line_end=imp.line,
                     category=FindingCategory.AI_QUALITY,
                     severity=FindingSeverity.MEDIUM,
-                    confidence=0.75,
+                    confidence=0.60,
                     title=f"Undeclared or potentially hallucinated JS/TS dependency '{pkg}'",
                     description=(
-                        f"Package '{raw}' is imported, but '{pkg}' is not declared in package.json dependencies or devDependencies."
+                        f"Package '{raw}' is imported, but '{pkg}' is not declared in package.json "
+                        "dependencies, devDependencies, peerDependencies, or optionalDependencies."
                     ),
                     impact="Build or runtime failure in clean installs, or possible hallucinated package name.",
                     evidence=f"Import '{raw}' at line {imp.line}.",
