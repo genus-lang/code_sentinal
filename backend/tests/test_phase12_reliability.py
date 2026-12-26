@@ -1,0 +1,323 @@
+"""Phase 12 tests: separated evidence metrics, security non-suppression, KG extensions,
+dependency-aware cache, agent failure isolation, feedback, language registry, and health diagnostics.
+"""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from app.agents.evidence_validator import EvidenceValidator
+from app.agents.orchestrator import AnalysisOrchestrator
+from app.agents.repository_agent import RepositoryUnderstandingAgent
+from app.database.session import SessionLocal
+from app.main import app
+from app.models.entities import Repository
+from app.schemas.analysis import AnalysisConfig
+from app.schemas.finding import (
+    FindingCategory,
+    FindingSchema,
+    FindingSeverity,
+    RemovalSafety,
+    VerificationTier,
+)
+from app.services.analysis_cache import AnalysisCache, compute_dependency_fingerprint
+from app.services.knowledge_graph import SharedKnowledgeGraph
+from app.services.repository_profiler import profile_repository
+
+
+def _make_repo(tmp_path: Path) -> Path:
+    (tmp_path / "requirements.txt").write_text("fastapi==0.115.0\n", encoding="utf-8")
+    (tmp_path / "models.py").write_text(
+        "class BaseEntity:\n"
+        "    pass\n\n"
+        "class UserEntity(BaseEntity):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "import importlib\n\n"
+        "def load_plugin(name):\n"
+        "    return importlib.import_module(name)\n\n"
+        "@app.get('/ping')\n"
+        "def ping():\n"
+        "    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def test_knowledge_graph_inheritance_hooks_and_dynamic_imports(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    ctx = RepositoryUnderstandingAgent().analyze(repo, "kg-p12")
+    _, hashes = profile_repository(repo, ctx)
+    kg = SharedKnowledgeGraph(ctx, file_hashes=hashes, repo_root=repo)
+    summary = kg.summarize()
+
+    assert summary.inheritance_edges >= 1
+    assert summary.framework_hook_symbols >= 1
+    assert summary.dynamic_import_files >= 1
+    assert "dynamic imports" in summary.completeness_note.lower()
+    assert kg.is_referenced_externally("models.py", "BaseEntity") is True
+    assert kg.is_referenced_externally("routes.py", "ping") is True
+
+
+def test_evidence_validator_separates_corroboration_and_never_suppresses_security(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    ctx = RepositoryUnderstandingAgent().analyze(repo, "ev-p12")
+    _, hashes = profile_repository(repo, ctx)
+    kg = SharedKnowledgeGraph(ctx, file_hashes=hashes, repo_root=repo)
+
+    raw = [
+        # Two independent sources agree -> confidence stays max(0.82, 0.90) = 0.90 (no inflation!)
+        FindingSchema(
+            file="routes.py",
+            line_start=6,
+            line_end=6,
+            category=FindingCategory.BUG,
+            severity=FindingSeverity.HIGH,
+            confidence=0.82,
+            title="Bare except hides error",
+            description="Catches all exceptions.",
+            detection_sources=["AST_BUG_AGENT"],
+        ),
+        FindingSchema(
+            file="routes.py",
+            line_start=6,
+            line_end=6,
+            category=FindingCategory.BUG,
+            severity=FindingSeverity.MEDIUM,
+            confidence=0.90,
+            title="Ruff [E722] bare except",
+            description="Avoid bare except.",
+            detection_sources=["RUFF"],
+        ),
+        # Low-confidence AI-only SECURITY finding -> MUST NOT be suppressed!
+        FindingSchema(
+            file="routes.py",
+            line_start=3,
+            line_end=4,
+            category=FindingCategory.SECURITY,
+            severity=FindingSeverity.HIGH,
+            confidence=0.28,
+            title="[LLM] Potential dynamic module loading injection",
+            description="Module name may be user-controlled.",
+            detection_sources=["AI_LLM_REVIEW"],
+        ),
+        # Dead-code candidate bound to framework hook decorator -> EXTERNALLY_REFERENCED
+        FindingSchema(
+            file="routes.py",
+            line_start=6,
+            line_end=7,
+            category=FindingCategory.DEAD_CODE,
+            severity=FindingSeverity.LOW,
+            confidence=0.72,
+            title="Unused function 'ping'",
+            description="No local caller found.",
+            removal_safety=RemovalSafety.SAFE_TO_REMOVE,
+            detection_sources=["DEAD_CODE_AGENT"],
+        ),
+    ]
+
+    validated, summary = EvidenceValidator().validate(raw, knowledge_graph=kg)
+    assert summary.suppressed_weak == 0
+
+    bare = next(f for f in validated if "bare except" in f.title.lower())
+    assert bare.confidence == 0.90
+    assert bare.corroboration_count == 2
+    assert bare.verification_tier == VerificationTier.CONFIRMED
+    assert bare.validation_decision == "CONFIRMED_CORROBORATED"
+
+    sec = next(f for f in validated if f.category == FindingCategory.SECURITY)
+    assert sec.verification_tier == VerificationTier.UNVERIFIED
+    assert sec.validation_decision == "UNCERTAIN_SECURITY_REVIEW_REQUIRED"
+
+    hook = next(f for f in validated if "ping" in f.title.lower())
+    assert hook.removal_safety == RemovalSafety.EXTERNALLY_REFERENCED
+    assert hook.validation_decision == "PROTECTED_EXTERNALLY_REFERENCED"
+    assert hook.auto_fix_available is False
+
+
+def test_dependency_fingerprint_and_cache_invalidation(tmp_path: Path) -> None:
+    fp1 = compute_dependency_fingerprint({"requirements.txt": "aaa", "app.py": "111"})
+    fp2 = compute_dependency_fingerprint({"requirements.txt": "bbb", "app.py": "111"})
+    assert fp1 != fp2
+
+    cache = AnalysisCache("repo-dep", cache_dir=tmp_path, config_fingerprint=fp1)
+    sample = [
+        FindingSchema(
+            file="app.py",
+            line_start=1,
+            line_end=1,
+            category=FindingCategory.BUG,
+            severity=FindingSeverity.LOW,
+            confidence=0.8,
+            title="Issue",
+            description="Desc",
+        )
+    ]
+    cache.set_file_findings("bug_agent", "app.py", "111", sample)
+    cache.save()
+
+    # Different lockfile fingerprint -> cache miss!
+    reloaded = AnalysisCache("repo-dep", cache_dir=tmp_path, config_fingerprint=fp2)
+    _, _, hits = reloaded.get_partitioned_context("bug_agent", {"app.py": "111"})
+    assert hits == 0
+
+
+def test_orchestrator_isolates_agent_failure_as_partial(tmp_path: Path) -> None:
+    repo_dir = _make_repo(tmp_path)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for f in repo_dir.iterdir():
+            zf.write(f, arcname=f.name)
+
+    client = TestClient(app)
+    up = client.post(
+        "/api/repositories/upload",
+        files={"file": ("partial_test.zip", buf.getvalue(), "application/zip")},
+    )
+    assert up.status_code == 201
+    repo_id = up.json()["id"]
+
+    with SessionLocal() as db:
+        repo = db.get(Repository, repo_id)
+        assert repo is not None
+        orch = AnalysisOrchestrator()
+        with patch.object(orch.security_agent, "analyze", side_effect=RuntimeError("Simulated security tool crash")):
+            job, _, _, _, _ = orch.run_analysis(
+                db=db,
+                repository=repo,
+                config=AnalysisConfig(
+                    scan_mode="deep",
+                    enable_bug_detection=True,
+                    enable_security_analysis=True,
+                    use_cache=False,
+                ),
+            )
+        assert job.status == "PARTIAL"
+        assert job.duration_ms is not None and job.duration_ms >= 0
+        recs = {r["agent"]: r for r in (job.agent_executions or [])}
+        assert recs["security_agent"]["status"] == "FAILED"
+        assert "Simulated security tool crash" in recs["security_agent"]["error"]
+        assert recs["bug_agent"]["status"] == "COMPLETED"
+        assert recs["evidence_validator"]["status"] == "COMPLETED"
+
+
+def test_health_languages_feedback_and_reliability_endpoints(tmp_path: Path) -> None:
+    client = TestClient(app)
+
+    dh = client.get("/api/health/detailed")
+    assert dh.status_code == 200
+    dbody = dh.json()
+    assert dbody["database"]["ok"] is True
+    assert "api_key" not in str(dbody).lower()
+
+    langs = client.get("/api/health/languages")
+    assert langs.status_code == 200
+    lang_map = {item["language"]: item for item in langs.json()}
+    assert lang_map["python"]["parsing"] == "full"
+    assert lang_map["cpp"]["parsing"] == "none"
+
+    # Upload a repo containing a real finding and verify feedback update + reliability summary.
+    bad_file = tmp_path / "bad.py"
+    bad_file.write_text("import os\n\ndef f():\n    try:\n        return 1\n    except:\n        pass\n", encoding="utf-8")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.write(bad_file, arcname="bad.py")
+
+    up = client.post(
+        "/api/repositories/upload",
+        files={"file": ("fb_test.zip", buf.getvalue(), "application/zip")},
+    )
+    assert up.status_code == 201
+    run = client.post(
+        "/api/analysis/start",
+        json={"repository_id": up.json()["id"], "config": {"scan_mode": "deep", "enable_bug_detection": True}},
+    )
+    assert run.status_code == 201
+    findings = client.get(f"/api/analysis/{run.json()['id']}/findings").json()
+    assert findings
+
+    fid = findings[0]["id"]
+    fb = client.patch(
+        f"/api/analysis/findings/{fid}/feedback",
+        json={"status": "FALSE_POSITIVE", "note": "Intentional in legacy module"},
+    )
+    assert fb.status_code == 200
+    assert fb.json()["status"] == "FALSE_POSITIVE"
+    assert fb.json()["feedback_note"] == "Intentional in legacy module"
+
+    rel = client.get("/api/analysis/reliability/summary")
+    assert rel.status_code == 200
+    rbody = rel.json()
+    assert rbody["total_analyses"] >= 1
+    assert rbody["feedback_counts"].get("FALSE_POSITIVE", 0) >= 1
+
+
+def test_evidence_validator_merges_sql_injection_and_try_except_pass() -> None:
+    raw = [
+        FindingSchema(
+            file="app.py",
+            line_start=7,
+            line_end=7,
+            category=FindingCategory.SECURITY,
+            severity=FindingSeverity.HIGH,
+            confidence=0.88,
+            title="[S608] Possible SQL injection vector through string-based query construction",
+            description="Ruff SQL injection warning.",
+            detection_sources=["RUFF"],
+        ),
+        FindingSchema(
+            file="app.py",
+            line_start=8,
+            line_end=8,
+            category=FindingCategory.SECURITY,
+            severity=FindingSeverity.CRITICAL,
+            confidence=0.95,
+            title="SQL injection risk in database query (CWE-89)",
+            description="Security agent SQL injection.",
+            detection_sources=["SECURITY_AGENT"],
+        ),
+        FindingSchema(
+            file="app.py",
+            line_start=35,
+            line_end=36,
+            category=FindingCategory.SECURITY,
+            severity=FindingSeverity.HIGH,
+            confidence=0.88,
+            title="[S110] `try`-`except`-`pass` detected, consider logging the exception",
+            description="Ruff S110.",
+            detection_sources=["RUFF"],
+        ),
+        FindingSchema(
+            file="app.py",
+            line_start=35,
+            line_end=35,
+            category=FindingCategory.SECURITY,
+            severity=FindingSeverity.LOW,
+            confidence=0.92,
+            title="[bandit:B110] Try, Except, Pass detected. (CWE-703)",
+            description="Bandit B110.",
+            detection_sources=["BANDIT"],
+        ),
+    ]
+
+    validated, summary = EvidenceValidator().validate(raw)
+    assert summary.raw_findings == 4
+    assert summary.after_dedup == 2
+    assert summary.corroborated_multi_source == 2
+
+    sqli = next(f for f in validated if "sql injection" in f.title.lower())
+    assert sqli.severity == FindingSeverity.CRITICAL
+    assert sqli.corroboration_count == 2
+    assert sqli.verification_tier == VerificationTier.CONFIRMED
+
+    swallow = next(f for f in validated if "except" in f.title.lower())
+    assert swallow.severity == FindingSeverity.HIGH
+    assert swallow.corroboration_count == 2
+    assert swallow.verification_tier == VerificationTier.CONFIRMED

@@ -1,0 +1,117 @@
+{
+  "benchmark_name": "ecommerce_mini",
+  "description": "Ground-truth seeded benchmark containing all 10 defect categories from Section 16 plus a clean control module (pricing.py).",
+  "repository_path": "benchmark/seeded_bugs/ecommerce_mini",
+  "expected_findings": [
+    {
+      "id": "GT-01",
+      "file": "app.py",
+      "line_start": 1,
+      "line_end": 1,
+      "line_tolerance": 1,
+      "category": "DEAD_CODE",
+      "expected_keywords": ["unused import", "f401", "math"],
+      "severity": "LOW",
+      "description": "Unused import 'math'"
+    },
+    {
+      "id": "GT-02",
+      "file": "app.py",
+      "line_start": 48,
+      "line_end": 49,
+      "line_tolerance": 1,
+      "category": "DEAD_CODE",
+      "expected_keywords": ["unused function", "legacy_banner"],
+      "severity": "LOW",
+      "description": "Unused function 'legacy_banner()'"
+    },
+    {
+      "id": "GT-03",
+      "file": "app.py",
+      "line_start": 8,
+      "line_end": 8,
+      "line_tolerance": 2,
+      "category": "SECURITY",
+      "expected_keywords": ["sql injection", "cwe-89", "s608"],
+      "severity": "CRITICAL",
+      "description": "SQL injection in find_user()"
+    },
+    {
+      "id": "GT-04",
+      "file": "app.py",
+      "line_start": 12,
+      "line_end": 12,
+      "line_tolerance": 1,
+      "category": "BUG",
+      "expected_keywords": ["division by zero", "count"],
+      "severity": "MEDIUM",
+      "description": "Unguarded division by zero in unit_price()"
+    },
+    {
+      "id": "GT-05",
+      "file": "app.py",
+      "line_start": 16,
+      "line_end": 16,
+      "line_tolerance": 1,
+      "category": "BUG",
+      "expected_keywords": ["age > 18", "off-by-one", "boundary"],
+      "severity": "MEDIUM",
+      "description": "Off-by-one boundary condition in is_adult()"
+    },
+    {
+      "id": "GT-06",
+      "file": "app.py",
+      "line_start": 20,
+      "line_end": 20,
+      "line_tolerance": 1,
+      "category": "BUG",
+      "expected_keywords": ["attributeerror", ".get()", "none"],
+      "severity": "MEDIUM",
+      "description": "Missing None handling in get_username()"
+    },
+    {
+      "id": "GT-07",
+      "file": "app.py",
+      "line_start": 25,
+      "line_end": 28,
+      "line_tolerance": 2,
+      "category": "OPTIMIZATION",
+      "expected_keywords": ["nested loop", "o(n"],
+      "severity": "MEDIUM",
+      "description": "Inefficient O(n*m) nested loop in match_orders()"
+    },
+    {
+      "id": "GT-08",
+      "file": "app.py",
+      "line_start": 35,
+      "line_end": 36,
+      "line_tolerance": 1,
+      "category": "BUG",
+      "expected_keywords": ["bare 'except:'", "e722", "except"],
+      "severity": "HIGH",
+      "description": "Bare except silently swallowing errors in charge_card()"
+    },
+    {
+      "id": "GT-09",
+      "file": "app.py",
+      "line_start": 40,
+      "line_end": 40,
+      "line_tolerance": 1,
+      "category": "SECURITY",
+      "expected_keywords": ["jwt", "verify", "cwe-347"],
+      "severity": "CRITICAL",
+      "description": "Insecure JWT decoding without signature verification"
+    },
+    {
+      "id": "GT-10",
+      "file": "app.py",
+      "line_start": 44,
+      "line_end": 44,
+      "line_tolerance": 1,
+      "category": "OPTIMIZATION",
+      "expected_keywords": ["sim115", "context handler", "open"],
+      "severity": "LOW",
+      "description": "Unclosed file handle / resource leak in read_invoice()"
+    }
+  ]
+}

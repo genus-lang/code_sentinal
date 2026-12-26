@@ -1,0 +1,80 @@
+{
+  "benchmark_name": "ecommerce_mini",
+  "timestamp": "2026-12-26T14:57:39.388890Z",
+  "total_ground_truth": 10,
+  "total_reported_findings": 12,
+  "true_positives": 10,
+  "false_positives": 2,
+  "false_negatives": 0,
+  "precision": 0.8333,
+  "recall": 1.0,
+  "f1_score": 0.9091,
+  "false_positive_rate": 0.1667,
+  "false_negative_rate": 0.0,
+  "dead_code_precision": 1.0,
+  "patch_attempts": 12,
+  "patches_generated": 4,
+  "patches_validated": 0,
+  "patches_passed": 0,
+  "patch_success_rate": 0.3333,
+  "test_pass_rate": 0.0,
+  "regression_rate": 0.0,
+  "average_review_time_seconds": 3.016,
+  "estimated_cost_usd": 0.0,
+  "matched_ids": [
+    "GT-01",
+    "GT-02",
+    "GT-03",
+    "GT-04",
+    "GT-05",
+    "GT-06",
+    "GT-07",
+    "GT-08",
+    "GT-09",
+    "GT-10"
+  ],
+  "missed_ids": [],
+  "per_category": [
+    {
+      "category": "BUG",
+      "tp": 4,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    {
+      "category": "DEAD_CODE",
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    {
+      "category": "OPTIMIZATION",
+      "tp": 2,
+      "fp": 1,
+      "fn": 0,
+      "precision": 0.6667,
+      "recall": 1.0,
+      "f1": 0.8
+    },
+    {
+      "category": "SECURITY",
+      "tp": 2,
+      "fp": 1,
+      "fn": 0,
+      "precision": 0.6667,
+      "recall": 1.0,
+      "f1": 0.8
+    }
+  ],
+  "unmatched_findings": [
+    "app.py:35 [SECURITY/HIGH] [S110] `try`-`except`-`pass` detected, consider logging the exception",
+    "app.py:28 [OPTIMIZATION/MEDIUM] [PERF401] Use `list.extend` to create a transformed list"
+  ],
+  "report_path": "benchmark/reports/latest_report.json"
+}

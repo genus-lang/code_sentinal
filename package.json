@@ -1,0 +1,15 @@
+{
+  "name": "codesentinel-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-Powered Autonomous Code Review, Bug Detection & Intelligent Refactoring Agent",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace apps/web run dev",
+    "build:web": "npm --workspace apps/web run build",
+    "dev:api": "python -m uvicorn app.main:app --app-dir backend --reload --host 0.0.0.0 --port 8000",
+    "test:api": "python -m pytest backend/tests -v"
+  }
+}

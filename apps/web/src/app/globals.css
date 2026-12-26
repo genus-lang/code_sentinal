@@ -1,0 +1,96 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-inter), "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-bg: var(--cs-bg);
+  --color-sidebar: var(--cs-sidebar);
+  --color-surface: var(--cs-surface);
+  --color-surface-2: var(--cs-surface-2);
+  --color-border: var(--cs-border);
+  --color-fg: var(--cs-fg);
+  --color-fg-secondary: var(--cs-fg-secondary);
+  --color-fg-muted: var(--cs-fg-muted);
+
+  --color-brand: #6366f1;
+  --color-brand-hover: #4f46e5;
+  --color-brand-subtle: var(--cs-brand-subtle);
+
+  --color-critical: #ef4444;
+  --color-high: #f97316;
+  --color-medium: #eab308;
+  --color-low: #3b82f6;
+  --color-success: #22c55e;
+  --color-info: #6366f1;
+}
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --cs-bg: #090b10;
+  --cs-sidebar: #0d1017;
+  --cs-surface: #11151d;
+  --cs-surface-2: #171c26;
+  --cs-border: #252b38;
+  --cs-fg: #f1f5f9;
+  --cs-fg-secondary: #94a3b8;
+  --cs-fg-muted: #64748b;
+  --cs-brand-subtle: rgba(99, 102, 241, 0.14);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --cs-bg: #f8fafc;
+  --cs-sidebar: #ffffff;
+  --cs-surface: #ffffff;
+  --cs-surface-2: #f1f5f9;
+  --cs-border: #e2e8f0;
+  --cs-fg: #0f172a;
+  --cs-fg-secondary: #475569;
+  --cs-fg-muted: #64748b;
+  --cs-brand-subtle: rgba(99, 102, 241, 0.1);
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--cs-border);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--cs-bg);
+  color: var(--cs-fg);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+/* Subtle custom scrollbars for code diffs & tables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--cs-border);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--cs-fg-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

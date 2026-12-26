@@ -1,0 +1,41 @@
+# Dependencies & Environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+
+# Next.js / Frontend Build
+apps/web/.next/
+apps/web/out/
+dist/
+build/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+id_rsa*
+storage/.token_master_key
+
+# Runtime Storage & DB
+storage/repos/*
+!storage/repos/.gitkeep
+storage/cache/*
+!storage/cache/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
+*.tsbuildinfo
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
