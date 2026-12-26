@@ -8,6 +8,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   BrainCircuit,
   CheckCircle2,
+  CircleDot,
   ExternalLink,
   GitPullRequest,
   Loader2,
@@ -23,14 +24,20 @@ import { api, ApiError } from "@/lib/api";
 import type {
   AnalysisDetail,
   AnalysisSummary,
+  AutoFixPullRequestResponse,
+  BatchCreateIssuesResponse,
+  CreateIssueResponse,
   ExplainFindingResponse,
   ExplanationLevel,
   Finding,
   FindingCategory,
+  GitHubConnectionResponse,
+  GitHubStatus,
   Repository,
 } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
+import { Dialog } from "@/components/ui/Dialog";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { Tabs } from "@/components/ui/Tabs";
@@ -65,12 +72,34 @@ function FindingsInner() {
   const [generatingFix, setGeneratingFix] = React.useState(false);
   const [updatingFeedback, setUpdatingFeedback] = React.useState(false);
 
+  // GitHub direct automation state
+  const [ghStatus, setGhStatus] = React.useState<GitHubStatus | null>(null);
+  const [ghConnection, setGhConnection] = React.useState<GitHubConnectionResponse | null>(null);
+  const [creatingIssue, setCreatingIssue] = React.useState(false);
+  const [createdIssues, setCreatedIssues] = React.useState<Record<string, CreateIssueResponse>>({});
+  const [creatingAutoPr, setCreatingAutoPr] = React.useState(false);
+  const [autoPrResults, setAutoPrResults] = React.useState<Record<string, AutoFixPullRequestResponse>>({});
+  const [autoPrConfirmFinding, setAutoPrConfirmFinding] = React.useState<Finding | null>(null);
+  const [batchIssueOpen, setBatchIssueOpen] = React.useState(false);
+  const [batchMinSeverity, setBatchMinSeverity] = React.useState<"CRITICAL" | "HIGH" | "MEDIUM">("HIGH");
+  const [batchMaxIssues, setBatchMaxIssues] = React.useState(10);
+  const [batchCreating, setBatchCreating] = React.useState(false);
+  const [batchResult, setBatchResult] = React.useState<BatchCreateIssuesResponse | null>(null);
+
   // Load analysis list once.
   React.useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const repos = await api.listRepositories();
+        const [repos, gh, conn] = await Promise.all([
+          api.listRepositories(),
+          api.getGitHubStatus().catch(() => null),
+          api.getGitHubConnection().catch(() => null),
+        ]);
+        if (mounted) {
+          setGhStatus(gh);
+          setGhConnection(conn);
+        }
         const list: Array<{ repo: Repository; job: AnalysisSummary }> = [];
         for (const repo of repos) {
           const jobs = await api.listRepositoryAnalyses(repo.id);
@@ -225,6 +254,124 @@ function FindingsInner() {
   };
 
   const currentMeta = analyses.find((a) => a.job.id === selectedAnalysisId);
+  const isGitHubRepo = Boolean(
+    currentMeta?.repo.repository_url &&
+      buildGitHubBlobUrl({
+        repositoryUrl: currentMeta.repo.repository_url,
+        filePath: "README.md",
+      }),
+  );
+  const githubConnected = Boolean(ghConnection?.connected || ghStatus?.token_configured);
+
+  const handleCreateIssue = async (finding: Finding) => {
+    if (!githubConnected) {
+      toast({
+        tone: "info",
+        title: "Connect GitHub first",
+        description: "Authorize your GitHub account on the GitHub page to create issues.",
+      });
+      router.push("/github");
+      return;
+    }
+    setCreatingIssue(true);
+    try {
+      const res = await api.createGitHubIssue(finding.id);
+      setCreatedIssues((prev) => ({ ...prev, [finding.id]: res }));
+      toast({
+        tone: "success",
+        title: `GitHub Issue #${res.issue_number} created`,
+        description: `${res.owner}/${res.repo}`,
+      });
+    } catch (err) {
+      toast({
+        tone: "error",
+        title: "Could not create GitHub issue",
+        description: err instanceof ApiError ? err.message : "GitHub API error.",
+      });
+    } finally {
+      setCreatingIssue(false);
+    }
+  };
+
+  const handleBatchCreateIssues = async () => {
+    if (!selectedAnalysisId) return;
+    if (!githubConnected) {
+      toast({
+        tone: "info",
+        title: "Connect GitHub first",
+        description: "Authorize your GitHub account on the GitHub page to create issues.",
+      });
+      setBatchIssueOpen(false);
+      router.push("/github");
+      return;
+    }
+    setBatchCreating(true);
+    try {
+      const res = await api.batchCreateGitHubIssues(selectedAnalysisId, {
+        min_severity: batchMinSeverity,
+        max_issues: batchMaxIssues,
+      });
+      setBatchResult(res);
+      setCreatedIssues((prev) => {
+        const next = { ...prev };
+        for (const iss of res.issues) {
+          next[iss.finding_id] = iss;
+        }
+        return next;
+      });
+      toast({
+        tone: "success",
+        title: `Created ${res.created_count} GitHub issue(s)`,
+        description: res.skipped_count > 0 ? `${res.skipped_count} additional finding(s) skipped due to cap.` : `${res.owner}/${res.repo}`,
+      });
+    } catch (err) {
+      toast({
+        tone: "error",
+        title: "Batch issue creation failed",
+        description: err instanceof ApiError ? err.message : "GitHub API error.",
+      });
+    } finally {
+      setBatchCreating(false);
+    }
+  };
+
+  const handleAutoFixAndPr = async (finding: Finding) => {
+    if (!githubConnected) {
+      toast({
+        tone: "info",
+        title: "Connect GitHub first",
+        description: "Authorize your GitHub account on the GitHub page to open Pull Requests.",
+      });
+      setAutoPrConfirmFinding(null);
+      router.push("/github");
+      return;
+    }
+    setCreatingAutoPr(true);
+    try {
+      const res = await api.autoFixAndCreatePR(finding.id, { use_llm: true });
+      setAutoPrResults((prev) => ({ ...prev, [finding.id]: res }));
+      setFindings((prev) =>
+        prev.map((f) => (f.id === finding.id ? { ...f, status: "APPROVED_FIX" } : f)),
+      );
+      if (activeFinding?.id === finding.id) {
+        setActiveFinding({ ...finding, status: "APPROVED_FIX" });
+      }
+      setAutoPrConfirmFinding(null);
+      toast({
+        tone: "success",
+        title: `Pull Request #${res.pull_request_number} opened`,
+        description: `${res.branch_name} -> ${res.base_branch}`,
+      });
+    } catch (err) {
+      toast({
+        tone: "error",
+        title: "Auto-Fix & PR failed",
+        description: err instanceof ApiError ? err.message : "Could not generate fix or open PR.",
+      });
+    } finally {
+      setCreatingAutoPr(false);
+    }
+  };
 
   if (!loading && analyses.length === 0) {
     return (
@@ -295,6 +442,18 @@ function FindingsInner() {
               Review Patches
             </Button>
           </Link>
+          {isGitHubRepo && (
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setBatchResult(null);
+                setBatchIssueOpen(true);
+              }}
+            >
+              <CircleDot className="h-3.5 w-3.5" />
+              Create Issues
+            </Button>
+          )}
           <Link href={selectedAnalysisId ? `/github?analysisId=${selectedAnalysisId}` : "/github"}>
             <Button variant="outline">
               <GitPullRequest className="h-3.5 w-3.5" />
@@ -786,23 +945,74 @@ function FindingsInner() {
                     </button>
                   ))}
                 </div>
+                {isGitHubRepo && (createdIssues[activeFinding.id]?.issue_url || autoPrResults[activeFinding.id]?.pull_request_url) && (
+                  <section className="space-y-2">
+                    {createdIssues[activeFinding.id]?.issue_url && (
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-success/40 bg-success/10 px-3 py-2 text-[12px]">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-success">
+                          <CircleDot className="h-3.5 w-3.5" />
+                          Issue #{createdIssues[activeFinding.id].issue_number} created
+                        </span>
+                        <a
+                          href={createdIssues[activeFinding.id].issue_url!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-fg hover:underline"
+                        >
+                          View on GitHub <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                    )}
+                    {autoPrResults[activeFinding.id]?.pull_request_url && (
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-brand/40 bg-brand-subtle/20 px-3 py-2 text-[12px]">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-brand">
+                          <GitPullRequest className="h-3.5 w-3.5" />
+                          PR #{autoPrResults[activeFinding.id].pull_request_number} opened ({autoPrResults[activeFinding.id].branch_name})
+                        </span>
+                        <a
+                          href={autoPrResults[activeFinding.id].pull_request_url!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-fg hover:underline"
+                        >
+                          Open PR <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                    )}
+                  </section>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => handleExplain(activeFinding)}
-                  loading={loadingExplain}
-                >
-                  {!loadingExplain && <BrainCircuit className="h-3.5 w-3.5" />}
-                  Explain Finding
-                </Button>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => handleExplain(activeFinding)}
+                    loading={loadingExplain}
+                  >
+                    {!loadingExplain && <BrainCircuit className="h-3.5 w-3.5" />}
+                    Explain
+                  </Button>
+                  {isGitHubRepo && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleCreateIssue(activeFinding)}
+                      loading={creatingIssue}
+                    >
+                      {!creatingIssue && <CircleDot className="h-3.5 w-3.5" />}
+                      Create Issue
+                    </Button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
                   {activeFinding.validation_status === "PASSED" && (
                     <span className="inline-flex items-center gap-1 text-[11.5px] text-success">
                       <CheckCircle2 className="h-3.5 w-3.5" /> Verified
                     </span>
                   )}
                   <Button
+                    variant={isGitHubRepo ? "secondary" : "primary"}
                     size="sm"
                     onClick={() => handleGenerateFix(activeFinding)}
                     loading={generatingFix}
@@ -814,6 +1024,16 @@ function FindingsInner() {
                     )}
                     Generate Fix
                   </Button>
+                  {isGitHubRepo && (
+                    <Button
+                      size="sm"
+                      onClick={() => setAutoPrConfirmFinding(activeFinding)}
+                      loading={creatingAutoPr}
+                    >
+                      {!creatingAutoPr && <GitPullRequest className="h-3.5 w-3.5" />}
+                      Fix &amp; Open PR
+                    </Button>
+                  )}
                 </div>
                 </div>
               </div>
@@ -821,6 +1041,123 @@ function FindingsInner() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* Batch Create GitHub Issues Dialog */}
+      <Dialog
+        open={batchIssueOpen}
+        onClose={() => setBatchIssueOpen(false)}
+        title="Create GitHub Issues"
+        description={`Open GitHub issues automatically for open findings in ${currentMeta?.repo.repository_name ?? "this repository"}.`}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setBatchIssueOpen(false)}>Close</Button>
+            {!batchResult && (
+              <Button loading={batchCreating} onClick={() => void handleBatchCreateIssues()}>
+                <CircleDot className="h-3.5 w-3.5" />
+                {githubConnected ? "Create Issues on GitHub" : "Connect GitHub"}
+              </Button>
+            )}
+          </>
+        }
+      >
+        <div className="space-y-3 text-[12.5px]">
+          {!githubConnected && (
+            <div className="rounded-md border border-medium/40 bg-medium/10 px-3 py-2 text-fg">
+              Link your GitHub account on the <Link href="/github" className="font-medium text-brand hover:underline">GitHub page</Link> first.
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="batch-min-sev" className="mb-1 block text-[11.5px] font-medium text-fg-muted">
+                Minimum Severity
+              </label>
+              <select
+                id="batch-min-sev"
+                value={batchMinSeverity}
+                onChange={(e) => setBatchMinSeverity(e.target.value as "CRITICAL" | "HIGH" | "MEDIUM")}
+                className="h-9 w-full rounded-md border border-border bg-surface-2 px-2.5 text-[12.5px] text-fg"
+              >
+                <option value="CRITICAL">Critical only</option>
+                <option value="HIGH">High &amp; Critical</option>
+                <option value="MEDIUM">Medium, High &amp; Critical</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="batch-max-iss" className="mb-1 block text-[11.5px] font-medium text-fg-muted">
+                Max Issues
+              </label>
+              <input
+                id="batch-max-iss"
+                type="number"
+                min={1}
+                max={25}
+                value={batchMaxIssues}
+                onChange={(e) => setBatchMaxIssues(Math.min(25, Math.max(1, Number(e.target.value) || 1)))}
+                className="h-9 w-full rounded-md border border-border bg-surface-2 px-2.5 font-mono text-[12.5px] text-fg"
+              />
+            </div>
+          </div>
+          {batchResult && (
+            <div className="space-y-1.5 rounded-md border border-success/40 bg-success/10 p-3">
+              <div className="font-medium text-success">
+                Created {batchResult.created_count} issue(s) on {batchResult.owner}/{batchResult.repo}
+                {batchResult.skipped_count > 0 ? ` (${batchResult.skipped_count} skipped by cap)` : ""}
+              </div>
+              <ul className="max-h-40 overflow-y-auto space-y-1 text-[11.5px]">
+                {batchResult.issues.map((iss) => (
+                  <li key={iss.finding_id} className="flex items-center justify-between gap-2">
+                    <span className="truncate text-fg-secondary">#{iss.issue_number} {iss.title}</span>
+                    {iss.issue_url && (
+                      <a
+                        href={iss.issue_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="shrink-0 text-brand hover:underline"
+                      >
+                        Open
+                      </a>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      </Dialog>
+
+      {/* Auto-Fix & Open PR Confirm Dialog */}
+      <Dialog
+        open={Boolean(autoPrConfirmFinding)}
+        onClose={() => setAutoPrConfirmFinding(null)}
+        title="Auto-Fix & Open Pull Request"
+        description="CodeSentinel AI will generate a syntax-verified fix, push it to a new branch, and open a Pull Request on GitHub."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setAutoPrConfirmFinding(null)}>Cancel</Button>
+            <Button
+              loading={creatingAutoPr}
+              onClick={() => autoPrConfirmFinding && void handleAutoFixAndPr(autoPrConfirmFinding)}
+            >
+              <GitPullRequest className="h-3.5 w-3.5" />
+              {githubConnected ? "Generate Fix & Open PR" : "Connect GitHub"}
+            </Button>
+          </>
+        }
+      >
+        {autoPrConfirmFinding && (
+          <div className="space-y-2 text-[12.5px] text-fg-secondary">
+            <p className="font-medium text-fg">{autoPrConfirmFinding.title}</p>
+            <p className="font-mono text-[11.5px]">
+              {autoPrConfirmFinding.file_path}:{autoPrConfirmFinding.line_start}
+            </p>
+            <p>
+              Target base branch (<code className="font-mono text-fg">{currentMeta?.repo.default_branch ?? "main"}</code>) will{" "}
+              <strong>not</strong> be modified directly — changes go to branch{" "}
+              <code className="font-mono text-brand">codesentinel/fix-{autoPrConfirmFinding.id.slice(0, 8)}</code>.
+            </p>
+          </div>
+        )}
+      </Dialog>
     </motion.div>
   );
 }

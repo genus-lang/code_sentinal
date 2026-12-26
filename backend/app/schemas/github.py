@@ -157,3 +157,66 @@ class WebhookResponse(BaseModel):
     event: str
     action: str | None = None
     message: str
+
+
+class CreateIssueRequest(BaseModel):
+    owner: str | None = Field(default=None, max_length=100)
+    repo: str | None = Field(default=None, max_length=120)
+    title: str | None = Field(default=None, max_length=240)
+    body: str | None = Field(default=None, max_length=10000)
+    labels: list[str] = Field(default_factory=list)
+    dry_run: bool = False
+
+
+class CreateIssueResponse(BaseModel):
+    dry_run: bool
+    owner: str
+    repo: str
+    finding_id: str
+    title: str
+    body: str
+    issue_number: int | None = None
+    issue_url: str | None = None
+
+
+class BatchCreateIssuesRequest(BaseModel):
+    owner: str | None = Field(default=None, max_length=100)
+    repo: str | None = Field(default=None, max_length=120)
+    finding_ids: list[str] = Field(default_factory=list)
+    min_severity: str = Field(default="HIGH", pattern="^(CRITICAL|HIGH|MEDIUM|LOW|INFO)$")
+    max_issues: int = Field(default=10, ge=1, le=25)
+    dry_run: bool = False
+
+
+class BatchCreateIssuesResponse(BaseModel):
+    dry_run: bool
+    owner: str
+    repo: str
+    created_count: int
+    skipped_count: int
+    issues: list[CreateIssueResponse] = Field(default_factory=list)
+
+
+class AutoFixPullRequestRequest(BaseModel):
+    owner: str | None = Field(default=None, max_length=100)
+    repo: str | None = Field(default=None, max_length=120)
+    base_branch: str | None = Field(default=None, max_length=100)
+    branch_name: str | None = Field(default=None, max_length=120)
+    use_llm: bool = True
+    dry_run: bool = False
+
+
+class AutoFixPullRequestResponse(BaseModel):
+    dry_run: bool
+    owner: str
+    repo: str
+    finding_id: str
+    patch_id: str
+    strategy: str
+    base_branch: str
+    branch_name: str
+    title: str
+    pull_request_number: int | None = None
+    pull_request_url: str | None = None
+    file_path: str
+    commit_sha: str | None = None

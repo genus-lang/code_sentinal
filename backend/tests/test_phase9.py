@@ -416,3 +416,124 @@ def test_github_device_flow_pending_mismatch_and_connected(tmp_path: Path, monke
     assert "DeviceFlowSecretToken" not in p3.text
 
     config_mod.get_settings.cache_clear()
+
+
+def test_github_issue_creation_batch_and_auto_pr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.models.entities import AnalysisJob, Finding, Repository
+
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "repos"))
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_" + "IssueAutoPrTestToken")
+    config_mod.get_settings.cache_clear()
+
+    test_engine = create_engine(
+        f"sqlite:///{tmp_path / 'test.db'}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    monkeypatch.setattr(session_mod, "engine", test_engine)
+    TestSession = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    monkeypatch.setattr(session_mod, "SessionLocal", TestSession)
+    session_mod.init_db()
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("import os\n\ndef hello():\n    return 'hi'\n", encoding="utf-8")
+
+    with TestSession() as db:
+        repo = Repository(
+            id="repo-gh-1",
+            repository_name="demo",
+            repository_url="https://github.com/octo/demo",
+            source_type="github",
+            local_path=str(repo_dir),
+            default_branch="main",
+            total_files=1,
+        )
+        job = AnalysisJob(
+            id="job-gh-1",
+            repository_id=repo.id,
+            status="COMPLETED",
+        )
+        f1 = Finding(
+            id="find-gh-1",
+            analysis_id=job.id,
+            file_path="app.py",
+            line_start=1,
+            line_end=1,
+            category="DEAD_CODE",
+            severity="HIGH",
+            confidence=0.95,
+            title="Unused import 'os'",
+            description="Module 'os' is imported but never used.",
+            status="OPEN",
+        )
+        f2 = Finding(
+            id="find-gh-2",
+            analysis_id=job.id,
+            file_path="app.py",
+            line_start=3,
+            line_end=4,
+            category="SECURITY",
+            severity="CRITICAL",
+            confidence=0.92,
+            title="Example critical issue",
+            description="Needs review.",
+            status="OPEN",
+        )
+        db.add_all([repo, job, f1, f2])
+        db.commit()
+
+    created_issues: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        GitHubClient,
+        "create_issue",
+        lambda _self, owner, repo, title, body, labels=None: (
+            created_issues.append((owner, repo, title)) or (len(created_issues), f"https://github.com/{owner}/{repo}/issues/{len(created_issues)}")
+        ),
+    )
+    monkeypatch.setattr(GitHubClient, "get_branch_sha", lambda _self, owner, repo, branch: "abc123")
+    monkeypatch.setattr(GitHubClient, "create_branch", lambda _self, owner, repo, branch_name, from_sha: {"ref": branch_name})
+    monkeypatch.setattr(GitHubClient, "get_file_sha", lambda _self, owner, repo, file_path, ref: "sha1")
+    monkeypatch.setattr(GitHubClient, "commit_file", lambda _self, owner, repo, file_path, content, message, branch, existing_sha=None: "commit1")
+    monkeypatch.setattr(
+        GitHubClient,
+        "create_pull_request",
+        lambda _self, owner, repo, title, body, head, base: (77, f"https://github.com/{owner}/{repo}/pull/77"),
+    )
+
+    app = create_app()
+    client = TestClient(app)
+
+    # Dry-run single issue
+    dry_iss = client.post("/api/github/findings/find-gh-1/issue", json={"dry_run": True})
+    assert dry_iss.status_code == 200
+    assert dry_iss.json()["dry_run"] is True
+    assert "https://github.com/octo/demo/blob/main/app.py#L1" in dry_iss.json()["body"]
+
+    # Live single issue
+    live_iss = client.post("/api/github/findings/find-gh-1/issue", json={})
+    assert live_iss.status_code == 200
+    assert live_iss.json()["issue_number"] == 1
+    assert live_iss.json()["issue_url"] == "https://github.com/octo/demo/issues/1"
+
+    # Batch create issues (capped at 1)
+    batch = client.post("/api/github/job-gh-1/issues", json={"min_severity": "HIGH", "max_issues": 1})
+    assert batch.status_code == 200
+    assert batch.json()["created_count"] == 1
+    assert batch.json()["skipped_count"] == 1
+
+    # Refuse base branch on auto-pr
+    bad_pr = client.post("/api/github/findings/find-gh-1/auto-pr", json={"branch_name": "main"})
+    assert bad_pr.status_code == 400
+
+    # Live one-click Fix & Open PR
+    auto_pr = client.post("/api/github/findings/find-gh-1/auto-pr", json={"use_llm": False})
+    assert auto_pr.status_code == 200
+    body = auto_pr.json()
+    assert body["pull_request_number"] == 77
+    assert body["pull_request_url"] == "https://github.com/octo/demo/pull/77"
+    assert body["branch_name"].startswith("codesentinel/fix-")
+    assert body["commit_sha"] == "commit1"
+
+    config_mod.get_settings.cache_clear()

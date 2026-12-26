@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlencode
+from pathlib import Path
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.agents.refactoring_agent import PatchGenerationError, RefactoringAgent
 from app.agents.repository_agent import RepositoryUnderstandingAgent
 from app.core.config import get_settings
 from app.core.token_crypto import (
@@ -23,8 +25,15 @@ from app.database.session import get_db
 from app.github.client import GitHubAPIError, GitHubClient, parse_owner_repo
 from app.github.pr_reviewer import PullRequestReviewer, verify_webhook_signature
 from app.models.entities import AnalysisJob, Finding, GitHubConnection, Patch, Repository
+from app.schemas.finding import ValidationStatus
 from app.schemas.github import (
+    AutoFixPullRequestRequest,
+    AutoFixPullRequestResponse,
+    BatchCreateIssuesRequest,
+    BatchCreateIssuesResponse,
     ConnectGitHubTokenRequest,
+    CreateIssueRequest,
+    CreateIssueResponse,
     CreatePullRequestRequest,
     CreatePullRequestResponse,
     GitHubAccountProfile,
@@ -576,6 +585,379 @@ def create_pull_request_from_approved_patches(
         pull_request_url=pr_url,
         files_changed=len(changes),
         changes=changes,
+    )
+
+
+_SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+
+def _build_github_blob_url(
+    owner: str,
+    repo: str,
+    ref: str,
+    file_path: str,
+    line_start: int,
+    line_end: int,
+) -> str:
+    enc_ref = "/".join(quote(seg, safe="") for seg in (ref or "main").split("/") if seg)
+    enc_path = "/".join(quote(seg, safe="") for seg in file_path.replace("\\", "/").lstrip("/").split("/") if seg)
+    anchor = f"#L{line_start}-L{line_end}" if line_end > line_start else f"#L{line_start}"
+    return f"https://github.com/{quote(owner, safe='')}/{quote(repo, safe='')}/blob/{enc_ref}/{enc_path}{anchor}"
+
+
+def _build_finding_issue_body(
+    finding: Finding,
+    owner: str,
+    repo: str,
+    ref: str,
+) -> str:
+    line_link = _build_github_blob_url(owner, repo, ref, finding.file_path, finding.line_start, finding.line_end)
+    line_label = (
+        f"{finding.line_start}-{finding.line_end}"
+        if finding.line_end > finding.line_start
+        else str(finding.line_start)
+    )
+    sections = [
+        f"Automated issue created by **CodeSentinel AI** for a `{finding.severity}` `{finding.category}` finding.",
+        "",
+        f"- **Location**: [`{finding.file_path}:{line_label}`]({line_link})",
+        f"- **Confidence**: {round(finding.confidence * 100)}%",
+        f"- **Verification Tier**: `{finding.verification_tier or 'LIKELY'}`",
+    ]
+    if finding.detection_sources:
+        sections.append(f"- **Sources**: {', '.join(f'`{s}`' for s in finding.detection_sources)}")
+    sections.extend(["", "### Summary", finding.description or finding.title])
+    if finding.impact:
+        sections.extend(["", "### Potential Impact", finding.impact])
+    if finding.evidence:
+        sections.extend(["", "### Evidence", "```", finding.evidence.strip(), "```"])
+    if finding.recommended_fix:
+        sections.extend(["", "### Recommended Fix", finding.recommended_fix])
+    return "\n".join(sections)
+
+
+def _resolve_repo_owner_name(
+    repo: Repository,
+    req_owner: str | None,
+    req_repo: str | None,
+) -> tuple[str, str]:
+    if req_owner and req_repo:
+        return req_owner.strip(), req_repo.strip()
+    parsed = parse_owner_repo(repo.repository_url)
+    if parsed is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Specify 'owner' and 'repo' or connect a GitHub repository URL.",
+        )
+    return parsed
+
+
+@router.post("/findings/{finding_id}/issue", response_model=CreateIssueResponse)
+def create_issue_for_finding(
+    finding_id: str,
+    request: CreateIssueRequest | None = None,
+    db: Session = Depends(get_db),
+) -> CreateIssueResponse:
+    """Create a GitHub Issue directly from a single CodeSentinel AI finding."""
+    req = request or CreateIssueRequest()
+    finding = db.get(Finding, finding_id)
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found.")
+    job = db.get(AnalysisJob, finding.analysis_id)
+    repo = db.get(Repository, job.repository_id) if job else None
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+
+    owner, repo_name = _resolve_repo_owner_name(repo, req.owner, req.repo)
+    ref = job.commit_sha or repo.default_branch or "main"
+    title = req.title or f"[{finding.severity}] {finding.title}"[:240]
+    body = req.body or _build_finding_issue_body(finding, owner, repo_name, ref)
+
+    if req.dry_run:
+        return CreateIssueResponse(
+            dry_run=True,
+            owner=owner,
+            repo=repo_name,
+            finding_id=finding.id,
+            title=title,
+            body=body,
+        )
+
+    token = resolve_github_token(db)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Connect your GitHub account first to create Issues. Use dry_run=true to preview.",
+        )
+
+    client = GitHubClient(token_override=token)
+    try:
+        issue_number, issue_url = client.create_issue(
+            owner=owner,
+            repo=repo_name,
+            title=title,
+            body=body,
+            labels=req.labels or None,
+        )
+    except GitHubAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    return CreateIssueResponse(
+        dry_run=False,
+        owner=owner,
+        repo=repo_name,
+        finding_id=finding.id,
+        title=title,
+        body=body,
+        issue_number=issue_number,
+        issue_url=issue_url,
+    )
+
+
+@router.post("/{analysis_id}/issues", response_model=BatchCreateIssuesResponse)
+def batch_create_issues(
+    analysis_id: str,
+    request: BatchCreateIssuesRequest | None = None,
+    db: Session = Depends(get_db),
+) -> BatchCreateIssuesResponse:
+    """Create GitHub Issues in batch for selected or high-severity findings in an analysis."""
+    req = request or BatchCreateIssuesRequest()
+    job = db.get(AnalysisJob, analysis_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis job not found.")
+    repo = db.get(Repository, job.repository_id)
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+
+    owner, repo_name = _resolve_repo_owner_name(repo, req.owner, req.repo)
+    ref = job.commit_sha or repo.default_branch or "main"
+
+    stmt = select(Finding).where(Finding.analysis_id == analysis_id)
+    if req.finding_ids:
+        stmt = stmt.where(Finding.id.in_(req.finding_ids))
+    findings = list(db.scalars(stmt).all())
+
+    if not req.finding_ids:
+        threshold = _SEVERITY_ORDER.get(req.min_severity, 1)
+        findings = [f for f in findings if _SEVERITY_ORDER.get(f.severity, 4) <= threshold and f.status == "OPEN"]
+
+    findings.sort(key=lambda f: (_SEVERITY_ORDER.get(f.severity, 4), -f.confidence, f.file_path, f.line_start))
+    selected = findings[: req.max_issues]
+    skipped = max(len(findings) - len(selected), 0)
+
+    if not req.dry_run:
+        token = resolve_github_token(db)
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Connect your GitHub account first to create Issues. Use dry_run=true to preview.",
+            )
+        client = GitHubClient(token_override=token)
+    else:
+        client = None
+
+    created: list[CreateIssueResponse] = []
+    for finding in selected:
+        title = f"[{finding.severity}] {finding.title}"[:240]
+        body = _build_finding_issue_body(finding, owner, repo_name, ref)
+        if client is None:
+            created.append(
+                CreateIssueResponse(
+                    dry_run=True,
+                    owner=owner,
+                    repo=repo_name,
+                    finding_id=finding.id,
+                    title=title,
+                    body=body,
+                )
+            )
+            continue
+        try:
+            issue_number, issue_url = client.create_issue(
+                owner=owner,
+                repo=repo_name,
+                title=title,
+                body=body,
+            )
+        except GitHubAPIError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        created.append(
+            CreateIssueResponse(
+                dry_run=False,
+                owner=owner,
+                repo=repo_name,
+                finding_id=finding.id,
+                title=title,
+                body=body,
+                issue_number=issue_number,
+                issue_url=issue_url,
+            )
+        )
+
+    return BatchCreateIssuesResponse(
+        dry_run=req.dry_run,
+        owner=owner,
+        repo=repo_name,
+        created_count=len(created),
+        skipped_count=skipped,
+        issues=created,
+    )
+
+
+@router.post("/findings/{finding_id}/auto-pr", response_model=AutoFixPullRequestResponse)
+def auto_fix_and_create_pr(
+    finding_id: str,
+    request: AutoFixPullRequestRequest | None = None,
+    db: Session = Depends(get_db),
+) -> AutoFixPullRequestResponse:
+    """One-click flow: generate a syntax-verified fix for a finding, commit to a new branch, and open a PR."""
+    req = request or AutoFixPullRequestRequest()
+    finding = db.get(Finding, finding_id)
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found.")
+    job = db.get(AnalysisJob, finding.analysis_id)
+    repo = db.get(Repository, job.repository_id) if job else None
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+
+    owner, repo_name = _resolve_repo_owner_name(repo, req.owner, req.repo)
+    base_branch = (req.base_branch or repo.default_branch or "main").strip()
+    branch_name = (req.branch_name or f"codesentinel/fix-{finding.id[:8]}").strip()
+    if branch_name == base_branch:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Refusing to commit directly to the base branch. Use a separate feature branch.",
+        )
+
+    # Reuse an existing syntax-valid patch for this finding, or generate a new one.
+    existing_patch = db.scalars(
+        select(Patch)
+        .where(Patch.finding_id == finding.id, Patch.syntax_check_passed.is_(True))
+        .order_by(Patch.created_at.desc())
+    ).first()
+
+    if existing_patch is None:
+        try:
+            candidate = RefactoringAgent().generate_patch(
+                repo_root=Path(repo.local_path),
+                finding=finding,
+                use_llm=req.use_llm,
+            )
+        except PatchGenerationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+        if not candidate.syntax_check_passed:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Generated candidate patch failed syntax verification; refusing to open PR.",
+            )
+        patch = Patch(
+            finding_id=finding.id,
+            original_code=candidate.original_code,
+            modified_code=candidate.modified_code,
+            diff=candidate.diff,
+            explanation=candidate.explanation,
+            strategy=candidate.strategy,
+            syntax_check_passed=True,
+            validation_status=ValidationStatus.NOT_TESTED.value,
+            approved_by_user=not req.dry_run,
+            status=PatchStatus.APPROVED.value if not req.dry_run else PatchStatus.PENDING_REVIEW.value,
+        )
+        db.add(patch)
+        db.flush()
+    else:
+        patch = existing_patch
+        if not req.dry_run:
+            patch.approved_by_user = True
+            patch.status = PatchStatus.APPROVED.value
+
+    if not req.dry_run:
+        finding.status = "APPROVED_FIX"
+    db.commit()
+    db.refresh(patch)
+
+    line_link = _build_github_blob_url(
+        owner, repo_name, job.commit_sha or base_branch, finding.file_path, finding.line_start, finding.line_end
+    )
+    title = f"fix: {finding.title}"[:180]
+    body_lines = [
+        "Automated pull request generated by **CodeSentinel AI** after user confirmation.",
+        "",
+        f"- **Finding**: [{finding.file_path}:{finding.line_start}]({line_link})",
+        f"- **Severity / Category**: `{finding.severity}` / `{finding.category}`",
+        f"- **Strategy**: `{patch.strategy or 'deterministic'}`",
+    ]
+    if patch.explanation:
+        body_lines.extend(["", "### Fix Explanation", patch.explanation])
+    if finding.description:
+        body_lines.extend(["", "### Original Finding", finding.description])
+    body = "\n".join(body_lines)
+
+    if req.dry_run:
+        return AutoFixPullRequestResponse(
+            dry_run=True,
+            owner=owner,
+            repo=repo_name,
+            finding_id=finding.id,
+            patch_id=patch.id,
+            strategy=patch.strategy or "deterministic",
+            base_branch=base_branch,
+            branch_name=branch_name,
+            title=title,
+            file_path=finding.file_path,
+        )
+
+    token = resolve_github_token(db)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Connect your GitHub account first to open Pull Requests.",
+        )
+
+    client = GitHubClient(token_override=token)
+    try:
+        base_sha = client.get_branch_sha(owner, repo_name, base_branch)
+        try:
+            client.create_branch(owner, repo_name, branch_name, base_sha)
+        except GitHubAPIError:
+            # If the branch already exists from a previous attempt, append a short suffix.
+            branch_name = f"{branch_name}-{patch.id[:4]}"
+            client.create_branch(owner, repo_name, branch_name, base_sha)
+
+        existing_sha = client.get_file_sha(owner, repo_name, finding.file_path, branch_name)
+        commit_sha = client.commit_file(
+            owner=owner,
+            repo=repo_name,
+            file_path=finding.file_path,
+            content=patch.modified_code,
+            message=title,
+            branch=branch_name,
+            existing_sha=existing_sha,
+        )
+        pr_number, pr_url = client.create_pull_request(
+            owner=owner,
+            repo=repo_name,
+            title=title,
+            body=body,
+            head=branch_name,
+            base=base_branch,
+        )
+    except GitHubAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    return AutoFixPullRequestResponse(
+        dry_run=False,
+        owner=owner,
+        repo=repo_name,
+        finding_id=finding.id,
+        patch_id=patch.id,
+        strategy=patch.strategy or "deterministic",
+        base_branch=base_branch,
+        branch_name=branch_name,
+        title=title,
+        pull_request_number=pr_number,
+        pull_request_url=pr_url,
+        file_path=finding.file_path,
+        commit_sha=commit_sha,
     )
 
 

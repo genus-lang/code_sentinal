@@ -3,9 +3,12 @@ import type {
   AnalysisDetail,
   AnalysisPlanPreviewResponse,
   AnalysisSummary,
+  AutoFixPullRequestResponse,
+  BatchCreateIssuesResponse,
   BatchGenerateFixesResponse,
   BenchmarkEvaluationReport,
   BenchmarkInfo,
+  CreateIssueResponse,
   CreatePullRequestResponse,
   DetailedHealthResponse,
   ExplainFindingResponse,
@@ -294,6 +297,51 @@ export const api = {
     request<CreatePullRequestResponse>(`/api/github/${analysisId}/pull-request`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  createGitHubIssue: (
+    findingId: string,
+    payload?: {
+      owner?: string;
+      repo?: string;
+      title?: string;
+      body?: string;
+      labels?: string[];
+      dry_run?: boolean;
+    },
+  ) =>
+    request<CreateIssueResponse>(`/api/github/findings/${findingId}/issue`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+  batchCreateGitHubIssues: (
+    analysisId: string,
+    payload?: {
+      owner?: string;
+      repo?: string;
+      finding_ids?: string[];
+      min_severity?: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "INFO";
+      max_issues?: number;
+      dry_run?: boolean;
+    },
+  ) =>
+    request<BatchCreateIssuesResponse>(`/api/github/${analysisId}/issues`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+  autoFixAndCreatePR: (
+    findingId: string,
+    payload?: {
+      owner?: string;
+      repo?: string;
+      base_branch?: string;
+      branch_name?: string;
+      use_llm?: boolean;
+      dry_run?: boolean;
+    },
+  ) =>
+    request<AutoFixPullRequestResponse>(`/api/github/findings/${findingId}/auto-pr`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
     }),
   reviewPullRequest: (payload: {
     owner: string;

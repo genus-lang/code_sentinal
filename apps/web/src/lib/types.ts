@@ -532,6 +532,42 @@ export interface CreatePullRequestResponse {
   }>;
 }
 
+export interface CreateIssueResponse {
+  dry_run: boolean;
+  owner: string;
+  repo: string;
+  finding_id: string;
+  title: string;
+  body: string;
+  issue_number: number | null;
+  issue_url: string | null;
+}
+
+export interface BatchCreateIssuesResponse {
+  dry_run: boolean;
+  owner: string;
+  repo: string;
+  created_count: number;
+  skipped_count: number;
+  issues: CreateIssueResponse[];
+}
+
+export interface AutoFixPullRequestResponse {
+  dry_run: boolean;
+  owner: string;
+  repo: string;
+  finding_id: string;
+  patch_id: string;
+  strategy: string;
+  base_branch: string;
+  branch_name: string;
+  title: string;
+  pull_request_number: number | null;
+  pull_request_url: string | null;
+  file_path: string;
+  commit_sha: string | null;
+}
+
 export interface PRInlineComment {
   path: string;
   line: number;

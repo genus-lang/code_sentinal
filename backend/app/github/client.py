@@ -210,6 +210,31 @@ class GitHubClient:
         html_url = str(data.get("html_url") or "")
         return number, html_url
 
+    def create_issue(
+        self,
+        owner: str,
+        repo: str,
+        title: str,
+        body: str,
+        labels: list[str] | None = None,
+    ) -> tuple[int, str]:
+        self._check_repo(owner, repo)
+        payload: dict[str, Any] = {
+            "title": title,
+            "body": body,
+        }
+        if labels:
+            payload["labels"] = labels
+        data = self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/issues",
+            json_body=payload,
+            require_auth=True,
+        )
+        number = int(data.get("number") or 0)
+        html_url = str(data.get("html_url") or "")
+        return number, html_url
+
     def get_pull_request(self, owner: str, repo: str, pull_number: int) -> dict[str, Any]:
         self._check_repo(owner, repo)
         return self._request("GET", f"/repos/{owner}/{repo}/pulls/{pull_number}")
