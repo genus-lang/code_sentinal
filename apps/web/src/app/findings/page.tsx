@@ -8,6 +8,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   BrainCircuit,
   CheckCircle2,
+  ExternalLink,
   GitPullRequest,
   Loader2,
   Search,
@@ -35,7 +36,7 @@ import { Skeleton } from "@/components/ui/Skeleton";
 import { Tabs } from "@/components/ui/Tabs";
 import { SeverityBadge } from "@/components/findings/SeverityBadge";
 import { useApp } from "@/components/layout/AppProvider";
-import { categoryLabel, cn, isToolDetected, scoreColorClass } from "@/lib/utils";
+import { buildGitHubBlobUrl, categoryLabel, cn, isToolDetected, scoreColorClass } from "@/lib/utils";
 
 type CategoryTab = "ALL" | FindingCategory;
 
@@ -525,16 +526,42 @@ function FindingsInner() {
                         </Badge>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveFinding(f);
-                          }}
-                        >
-                          Inspect
-                        </Button>
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {(() => {
+                            const ghUrl = buildGitHubBlobUrl({
+                              repositoryUrl: currentMeta?.repo.repository_url,
+                              ref: analysis?.commit_sha || currentMeta?.repo.default_branch,
+                              filePath: f.file_path,
+                              lineStart: f.line_start,
+                              lineEnd: f.line_end,
+                            });
+                            if (!ghUrl) return null;
+                            return (
+                              <a
+                                href={ghUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                title={`Open ${f.file_path}:${f.line_start} on GitHub`}
+                                aria-label={`Open ${f.file_path}:${f.line_start} on GitHub`}
+                                className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-surface-2 px-2 text-[11.5px] font-medium text-fg-secondary transition-colors hover:border-brand/50 hover:text-fg"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                GitHub
+                              </a>
+                            );
+                          })()}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveFinding(f);
+                            }}
+                          >
+                            Inspect
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -599,12 +626,37 @@ function FindingsInner() {
               </div>
 
               <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5 text-[13px]">
-                <div className="rounded-md border border-border bg-surface-2/60 p-3 font-mono text-[11.5px] text-fg-secondary">
-                  {activeFinding.file_path}:{activeFinding.line_start}
-                  {activeFinding.line_end > activeFinding.line_start ? `-${activeFinding.line_end}` : ""}
-                  <span className="ml-3 text-fg-muted">
-                    confidence {Math.round(activeFinding.confidence * 100)}% · validation {activeFinding.validation_status}
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface-2/60 p-3 font-mono text-[11.5px] text-fg-secondary">
+                  <div className="min-w-0">
+                    <span className="break-all">
+                      {activeFinding.file_path}:{activeFinding.line_start}
+                      {activeFinding.line_end > activeFinding.line_start ? `-${activeFinding.line_end}` : ""}
+                    </span>
+                    <span className="ml-2 text-fg-muted">
+                      confidence {Math.round(activeFinding.confidence * 100)}% · validation {activeFinding.validation_status}
+                    </span>
+                  </div>
+                  {(() => {
+                    const ghUrl = buildGitHubBlobUrl({
+                      repositoryUrl: currentMeta?.repo.repository_url,
+                      ref: analysis?.commit_sha || currentMeta?.repo.default_branch,
+                      filePath: activeFinding.file_path,
+                      lineStart: activeFinding.line_start,
+                      lineEnd: activeFinding.line_end,
+                    });
+                    if (!ghUrl) return null;
+                    return (
+                      <a
+                        href={ghUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 font-sans text-[11.5px] font-medium text-fg transition-colors hover:border-brand/50 hover:text-brand"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        Open on GitHub
+                      </a>
+                    );
+                  })()}
                 </div>
 
                 <section className="space-y-2">

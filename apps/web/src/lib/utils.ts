@@ -69,3 +69,58 @@ export function scoreColorClass(score: number | null | undefined): string {
   if (score >= 40) return "text-high";
   return "text-critical";
 }
+
+export function buildGitHubBlobUrl(params: {
+  repositoryUrl: string | null | undefined;
+  ref?: string | null;
+  filePath: string;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+}): string | null {
+  const rawUrl = params.repositoryUrl?.trim();
+  if (!rawUrl) return null;
+
+  let owner = "";
+  let repo = "";
+
+  const sshMatch = rawUrl.match(/^git@github\.com:([^/]+)\/(.+?)(?:\.git)?\/?$/i);
+  if (sshMatch) {
+    owner = sshMatch[1];
+    repo = sshMatch[2];
+  } else {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.hostname.toLowerCase() !== "github.com") return null;
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (parts.length < 2) return null;
+      owner = parts[0];
+      repo = parts[1].replace(/\.git$/i, "");
+    } catch {
+      return null;
+    }
+  }
+
+  if (!owner || !repo) return null;
+
+  const ref = (params.ref?.trim() || "main")
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
+  const cleanPath = params.filePath
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .split("/")
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join("/");
+  if (!cleanPath) return null;
+
+  let anchor = "";
+  const start = params.lineStart ?? 0;
+  const end = params.lineEnd ?? start;
+  if (start > 0) {
+    anchor = end > start ? `#L${start}-L${end}` : `#L${start}`;
+  }
+
+  return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${ref}/${cleanPath}${anchor}`;
+}
