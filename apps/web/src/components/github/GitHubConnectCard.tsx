@@ -4,6 +4,7 @@ import * as React from "react";
 import {
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   ExternalLink,
   Github,
@@ -18,7 +19,6 @@ import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Dialog } from "@/components/ui/Dialog";
 import { useApp } from "@/components/layout/AppProvider";
-import { formatRelativeTime } from "@/lib/utils";
 
 interface GitHubConnectCardProps {
   connection: GitHubConnectionResponse | null;
@@ -26,8 +26,24 @@ interface GitHubConnectCardProps {
   compact?: boolean;
 }
 
+function formatElapsedDuration(iso: string | null | undefined, nowMs: number): string {
+  if (!iso) return "0s";
+  const parsed = Date.parse(iso.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(iso) ? iso : `${iso}Z`);
+  if (Number.isNaN(parsed)) return "—";
+  const totalSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
 export function GitHubConnectCard({ connection, onChange, compact = false }: GitHubConnectCardProps) {
   const { toast } = useApp();
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
 
   // Modal states
   const [deviceOpen, setDeviceOpen] = React.useState(false);
@@ -58,6 +74,14 @@ export function GitHubConnectCard({ connection, onChange, compact = false }: Git
   }, []);
 
   React.useEffect(() => () => stopPolling(), [stopPolling]);
+
+  // Live session uptime timer (connection never auto-disconnects — stays linked until Disconnect).
+  React.useEffect(() => {
+    if (!connection?.connected) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [connection?.connected, connection?.account?.connected_at]);
 
   // Auto-poll GitHub once a device code session is active.
   React.useEffect(() => {
@@ -246,17 +270,20 @@ export function GitHubConnectCard({ connection, onChange, compact = false }: Git
                   Connected ({acc.auth_method.replace("_", " ").toUpperCase()})
                 </Badge>
               </div>
-              {!compact && (
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
-                  <span>Linked {formatRelativeTime(acc.connected_at)}</span>
-                  {acc.scopes.length > 0 && (
+                  <span className="inline-flex items-center gap-1 font-mono text-fg-secondary" title="Stays connected until you click Disconnect">
+                    <Clock className="h-3 w-3 text-success" />
+                    Active {formatElapsedDuration(acc.connected_at, nowMs)}
+                  </span>
+                  <span>·</span>
+                  <span>Stays connected until you disconnect</span>
+                  {!compact && acc.scopes.length > 0 && (
                     <>
                       <span>·</span>
                       <span className="font-mono">scopes: {acc.scopes.join(", ")}</span>
                     </>
                   )}
                 </div>
-              )}
             </div>
           </div>
           <Button variant="outline" size="sm" onClick={() => setDisconnectOpen(true)} className="shrink-0">
@@ -475,6 +502,7 @@ export function GitHubConnectCard({ connection, onChange, compact = false }: Git
             </a>
             <p className="text-[11px] text-fg-muted">
               Pre-selects <code className="font-mono">repo</code> and <code className="font-mono">read:user</code> scopes.
+              Choose <strong className="text-fg">No expiration</strong> on GitHub so it stays connected until you click Disconnect.
             </p>
           </div>
 
