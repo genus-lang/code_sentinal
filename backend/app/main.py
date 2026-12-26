@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import analysis, evaluation, github, health, patches, repositories
+from app.api.routes import analysis, evaluation, github, health, llm, patches, repositories
 from app.core.config import get_settings
 from app.database.session import init_db
 
@@ -48,6 +48,7 @@ def create_app() -> FastAPI:
         }
 
     app.include_router(health.router, prefix="/api")
+    app.include_router(llm.router, prefix="/api")
     app.include_router(repositories.router, prefix="/api")
     app.include_router(analysis.router, prefix="/api")
     app.include_router(patches.router, prefix="/api")

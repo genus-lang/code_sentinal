@@ -343,3 +343,52 @@ def test_tree_sitter_tsx_ignores_bare_ampersand_but_keeps_real_errors() -> None:
     broken_tsx = "export function Broken() {\n  const x = ;\n  return <div>{x}</div>;\n}\n"
     res_broken = analyze_js_ts_source(broken_tsx, "Broken.tsx", "tsx")
     assert len(res_broken.syntax_errors) >= 1
+
+
+def test_llm_runtime_toggle_cloud_vs_ollama(tmp_path: Path) -> None:
+    from app.core.config import Settings
+    from app.core.llm_runtime import (
+        LLMPreferences,
+        get_effective_llm_settings,
+        load_llm_preferences,
+        save_llm_preferences,
+        validate_ollama_base_url,
+    )
+
+    prefs_file = tmp_path / "llm_preferences.json"
+    base = Settings(
+        llm_provider="gemini",
+        llm_api_key="test-gemini-key",
+        llm_model="gemini-3.5-flash-lite",
+        llm_base_url="",
+    )
+
+    # Default -> keeps cloud provider untouched
+    eff_cloud = get_effective_llm_settings(base, prefs_path=prefs_file)
+    assert eff_cloud.llm_provider == "gemini"
+    assert eff_cloud.llm_model == "gemini-3.5-flash-lite"
+
+    # Save Ollama mode -> routes through OpenAI-compatible localhost endpoint without modifying base key
+    save_llm_preferences(
+        LLMPreferences(mode="ollama", ollama_base_url="http://localhost:11434/v1", ollama_model="qwen2.5-coder:3b"),
+        path=prefs_file,
+    )
+    assert load_llm_preferences(prefs_file).mode == "ollama"
+    eff_ollama = get_effective_llm_settings(base, prefs_path=prefs_file)
+    assert eff_ollama.llm_provider == "openai"
+    assert eff_ollama.llm_base_url == "http://localhost:11434/v1"
+    assert eff_ollama.llm_model == "qwen2.5-coder:3b"
+    assert eff_ollama.llm_api_key == "ollama"
+    assert base.llm_api_key == "test-gemini-key"
+
+    # Switching back -> restores cloud settings
+    save_llm_preferences(LLMPreferences(mode="cloud"), path=prefs_file)
+    eff_back = get_effective_llm_settings(base, prefs_path=prefs_file)
+    assert eff_back.llm_provider == "gemini"
+    assert eff_back.llm_api_key == "test-gemini-key"
+
+    # Non-local plain HTTP URL rejected
+    import pytest
+
+    with pytest.raises(ValueError, match="Plain HTTP"):
+        validate_ollama_base_url("http://example.com:11434/v1")

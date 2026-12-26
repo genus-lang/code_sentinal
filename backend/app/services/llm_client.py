@@ -15,7 +15,8 @@ from typing import Any
 
 import httpx
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
+from app.core.llm_runtime import get_effective_llm_settings
 
 # Approximate per-1M-token USD pricing for common models (fallback estimate only).
 _MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
@@ -102,7 +103,7 @@ class LLMClient:
         transport: httpx.BaseTransport | None = None,
         model_override: str | None = None,
     ) -> None:
-        self.settings = settings or get_settings()
+        self.settings = settings or get_effective_llm_settings()
         self.provider = self.settings.llm_provider.lower().strip()
         self.model = (model_override or self.settings.llm_model).strip()
         self.api_key = self.settings.llm_api_key.strip()

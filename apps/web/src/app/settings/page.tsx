@@ -8,6 +8,7 @@ import type { GitHubConnectionResponse, SandboxStatus } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { GitHubConnectCard } from "@/components/github/GitHubConnectCard";
+import { LLMProviderToggle } from "@/components/llm/LLMProviderToggle";
 import { useApp } from "@/components/layout/AppProvider";
 
 export default function SettingsPage() {
@@ -47,6 +48,9 @@ export default function SettingsPage() {
           {theme === "dark" ? "Switch to Light" : "Switch to Dark"}
         </Button>
       </div>
+
+      {/* AI Model Provider Toggle (Gemini vs Local Ollama) */}
+      <LLMProviderToggle />
 
       {/* Backend API */}
       <div className="rounded-lg border border-border bg-surface p-5 space-y-2">

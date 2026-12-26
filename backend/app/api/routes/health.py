@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.llm_runtime import get_effective_llm_settings
 from app.database.session import get_db
 from app.sandbox.docker_runner import DockerSandboxRunner
 from app.services.language_registry import LanguageCapability, get_language_capabilities
@@ -23,6 +24,7 @@ def health_check() -> dict[str, str]:
 def detailed_health_check(db: Session = Depends(get_db)) -> dict:
     """Probe backend subsystems without exposing credentials or secrets."""
     settings = get_settings()
+    llm_settings = get_effective_llm_settings(settings)
     db_ok = True
     db_error: str | None = None
     try:
@@ -42,12 +44,12 @@ def detailed_health_check(db: Session = Depends(get_db)) -> dict:
             "error": db_error,
         },
         "llm": {
-            "configured": settings.llm_enabled,
-            "provider": settings.llm_provider if settings.llm_enabled else None,
-            "default_model": settings.llm_model if settings.llm_enabled else None,
-            "fast_model_set": bool(settings.llm_fast_model.strip()),
-            "reasoning_model_set": bool(settings.llm_reasoning_model.strip()),
-            "coding_model_set": bool(settings.llm_coding_model.strip()),
+            "configured": llm_settings.llm_enabled,
+            "provider": llm_settings.llm_provider if llm_settings.llm_enabled else None,
+            "default_model": llm_settings.llm_model if llm_settings.llm_enabled else None,
+            "fast_model_set": bool(llm_settings.llm_fast_model.strip()),
+            "reasoning_model_set": bool(llm_settings.llm_reasoning_model.strip()),
+            "coding_model_set": bool(llm_settings.llm_coding_model.strip()),
         },
         "sandbox": {
             "cli_installed": sandbox_status.cli_installed,

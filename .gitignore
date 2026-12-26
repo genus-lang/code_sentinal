@@ -30,6 +30,7 @@ storage/repos/*
 !storage/repos/.gitkeep
 storage/cache/*
 !storage/cache/.gitkeep
+storage/llm_preferences.json
 *.db
 *.sqlite
 *.sqlite3

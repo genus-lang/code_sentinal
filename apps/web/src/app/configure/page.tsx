@@ -28,6 +28,7 @@ import type {
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { EmptyState } from "@/components/ui/EmptyState";
+import { LLMProviderToggle } from "@/components/llm/LLMProviderToggle";
 import { useApp } from "@/components/layout/AppProvider";
 import { cn } from "@/lib/utils";
 
@@ -320,6 +321,9 @@ function ConfigureAnalysisInner() {
           );
         })}
       </div>
+
+      {/* Live AI Provider Toggle (Gemini vs Local Ollama) */}
+      <LLMProviderToggle compact />
 
       {/* Live Analysis Plan Preview */}
       {planPreview && (

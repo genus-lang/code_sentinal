@@ -170,6 +170,24 @@ export interface DetailedHealthResponse {
   };
 }
 
+export type LLMMode = "cloud" | "ollama";
+
+export interface LLMStatusResponse {
+  active_mode: LLMMode;
+  active_provider: string | null;
+  active_model: string | null;
+  cloud_configured: boolean;
+  cloud_provider: string | null;
+  cloud_model: string | null;
+  ollama_base_url: string;
+  ollama_model: string;
+  ollama: {
+    running: boolean;
+    models: string[];
+    error: string | null;
+  };
+}
+
 export type SupportLevel = "full" | "partial" | "planned" | "none";
 
 export interface LanguageCapability {

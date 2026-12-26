@@ -18,7 +18,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
+from app.core.llm_runtime import get_effective_llm_settings
 from app.core.prompt_guard import HARDENED_SYSTEM_PROMPT, neutralize_untrusted_code
 from app.models.entities import Finding
 from app.schemas.finding import FindingCategory, RemovalSafety
@@ -110,7 +111,7 @@ class RefactoringAgent:
         settings: Settings | None = None,
         llm_client: LLMClient | None = None,
     ) -> None:
-        self.settings = settings or get_settings()
+        self.settings = settings or get_effective_llm_settings()
         self.llm_client = llm_client or LLMClient(self.settings)
 
     def generate_patch(

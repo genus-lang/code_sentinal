@@ -33,7 +33,7 @@ from app.agents.evidence_validator import (
 )
 from app.agents.repository_agent import RepositoryUnderstandingAgent
 from app.agents.security_agent import SecurityReviewAgent, build_security_summary
-from app.core.config import get_settings
+from app.core.llm_runtime import get_effective_llm_settings
 from app.models.entities import AnalysisJob, Finding, Repository, RepositoryMetrics
 from app.schemas.analysis import (
     AgentExecutionRecord,
@@ -103,7 +103,7 @@ class AnalysisOrchestrator:
             profile=profile,
             config=cfg,
             knowledge_graph=kg,
-            llm_configured=get_settings().llm_enabled,
+            llm_configured=get_effective_llm_settings().llm_enabled,
         )
         return profile, plan
 
@@ -151,7 +151,7 @@ class AnalysisOrchestrator:
                 profile=profile,
                 config=cfg,
                 knowledge_graph=kg,
-                llm_configured=get_settings().llm_enabled,
+                llm_configured=get_effective_llm_settings().llm_enabled,
             )
             selected = set(plan.selected_agents)
             agent_records: list[AgentExecutionRecord] = [

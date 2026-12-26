@@ -22,6 +22,8 @@ import type {
   GitHubStatus,
   HealthResponse,
   LanguageCapability,
+  LLMMode,
+  LLMStatusResponse,
   MutationTestReport,
   Patch,
   PatchStatus,
@@ -235,6 +237,14 @@ export const api = {
 
   // Sandbox
   getSandboxStatus: () => request<SandboxStatus>("/api/sandbox/status"),
+
+  // LLM Provider Toggle (Cloud vs Local Ollama)
+  getLLMStatus: () => request<LLMStatusResponse>("/api/llm/status"),
+  setLLMMode: (payload: { mode: LLMMode; ollama_model?: string; ollama_base_url?: string }) =>
+    request<LLMStatusResponse>("/api/llm/mode", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
 
   // GitHub
   getGitHubStatus: () => request<GitHubStatus>("/api/github/status"),
