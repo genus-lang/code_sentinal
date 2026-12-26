@@ -392,3 +392,67 @@ def test_llm_runtime_toggle_cloud_vs_ollama(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Plain HTTP"):
         validate_ollama_base_url("http://example.com:11434/v1")
+
+
+def test_file_classifier_excludes_prompt_files_and_keeps_broken_code(tmp_path: Path) -> None:
+    from app.services.file_classifier import evaluate_file_eligibility
+
+    prompt_text = (
+        "Build a premium Portfolio Admin Dashboard Overview Page.\n\n"
+        "Tech Stack:\n"
+        "* Next.js 15\n"
+        "* TypeScript\n"
+        "* Tailwind CSS\n"
+    )
+
+    # 1. Inside pasted_text/ with .tsx extension -> excluded
+    r1 = evaluate_file_eligibility(
+        "frontend/src/imports/pasted_text/admin-dashboard-overview.tsx",
+        "source",
+        "tsx",
+        prompt_text,
+    )
+    assert r1.eligible_for_analysis is False
+    assert r1.role == "doc"
+    assert "pasted_text" in r1.reason
+
+    # 2. Misnamed prose/prompt file outside special directory -> excluded by content heuristic
+    r2 = evaluate_file_eligibility(
+        "frontend/src/notes/dashboard-spec.tsx",
+        "source",
+        "tsx",
+        prompt_text,
+    )
+    assert r2.eligible_for_analysis is False
+    assert r2.role == "doc"
+
+    # 3. Genuine broken TSX/JS/PY code -> STILL eligible for syntax analysis!
+    broken_tsx = (
+        'import * as React from "react";\n'
+        "function Nav({ className, children, = true }) {\n"
+        "  return <div>{children}</div>;\n"
+        "}\n"
+    )
+    r3 = evaluate_file_eligibility("src/nav.tsx", "source", "tsx", broken_tsx)
+    assert r3.eligible_for_analysis is True
+    assert r3.role == "source"
+
+    r4 = evaluate_file_eligibility("src/broken.py", "source", "python", "def broken(:\n    pass\n")
+    assert r4.eligible_for_analysis is True
+    assert r4.role == "source"
+
+    # 4. End-to-end via RepositoryUnderstandingAgent
+    pt_dir = tmp_path / "src" / "imports" / "pasted_text"
+    pt_dir.mkdir(parents=True)
+    (pt_dir / "prompt.tsx").write_text(prompt_text, encoding="utf-8")
+    (tmp_path / "src" / "real_broken.tsx").write_text(broken_tsx, encoding="utf-8")
+
+    ctx = RepositoryUnderstandingAgent().analyze(tmp_path, "elig-test")
+    assert "src/imports/pasted_text/prompt.tsx" in ctx.excluded_non_code_files
+    prompt_info = next(f for f in ctx.files if f.path == "src/imports/pasted_text/prompt.tsx")
+    assert prompt_info.eligible_for_analysis is False
+    assert prompt_info.syntax_errors == []
+
+    broken_info = next(f for f in ctx.files if f.path == "src/real_broken.tsx")
+    assert broken_info.eligible_for_analysis is True
+    assert len(broken_info.syntax_errors) >= 1

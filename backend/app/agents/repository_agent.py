@@ -31,6 +31,7 @@ from app.schemas.repository import (
     RepositoryContextMap,
     RouteEndpoint,
 )
+from app.services.file_classifier import evaluate_file_eligibility
 
 EXTENSION_TO_LANGUAGE: dict[str, str] = {
     ".py": "python",
@@ -259,6 +260,7 @@ class RepositoryUnderstandingAgent:
         routes: list[RouteEndpoint] = []
         db_models: list[str] = []
         skipped_secret_files: list[str] = []
+        excluded_non_code_files: list[str] = []
         skipped_files = 0
         lang_counts: Counter[str] = Counter()
         entry_points: list[str] = []
@@ -315,19 +317,27 @@ class RepositoryUnderstandingAgent:
                     continue
 
                 line_count = source.count("\n") + (1 if source and not source.endswith("\n") else 0)
+                eligibility = evaluate_file_eligibility(rel_posix, role, language, source)
+                if role in {"source", "test"} and not eligibility.eligible_for_analysis:
+                    excluded_non_code_files.append(rel_posix)
+                effective_role = eligibility.role
+                effective_language = eligibility.language
+
                 file_info = ParsedFileInfo(
                     path=rel_posix,
-                    role=role,
-                    language=language,
+                    role=effective_role,
+                    language=effective_language,
                     size_bytes=size_bytes,
                     line_count=line_count,
+                    eligible_for_analysis=eligibility.eligible_for_analysis,
+                    classification_reason=eligibility.reason,
                 )
 
-                if role in {"source", "test"}:
-                    if language not in {"unknown"}:
-                        lang_counts[language] += 1
+                if eligibility.eligible_for_analysis and effective_role in {"source", "test"}:
+                    if effective_language not in {"unknown"}:
+                        lang_counts[effective_language] += 1
 
-                    if language == "python":
+                    if effective_language == "python":
                         py_res = analyze_python_source(source, rel_posix)
                         file_info.parser_used = "python_ast"
                         file_info.imports = py_res.imports
@@ -339,8 +349,8 @@ class RepositoryUnderstandingAgent:
                         file_info.syntax_errors = py_res.syntax_errors
                         routes.extend(py_res.routes)
                         db_models.extend(py_res.db_models)
-                    elif language in {"javascript", "typescript", "tsx"}:
-                        ts_res = analyze_js_ts_source(source, rel_posix, language)
+                    elif effective_language in {"javascript", "typescript", "tsx"}:
+                        ts_res = analyze_js_ts_source(source, rel_posix, effective_language)
                         file_info.parser_used = ts_res.parser_used
                         file_info.imports = ts_res.imports
                         file_info.functions = ts_res.functions
@@ -363,6 +373,7 @@ class RepositoryUnderstandingAgent:
             total_files=len(parsed_files),
             skipped_files=skipped_files,
             skipped_secret_files=sorted(skipped_secret_files),
+            excluded_non_code_files=sorted(excluded_non_code_files),
             primary_language=primary_language,
             languages=dict(lang_counts.most_common()),
             frameworks=frameworks,

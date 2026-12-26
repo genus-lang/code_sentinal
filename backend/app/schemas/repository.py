@@ -58,6 +58,8 @@ class ParsedFileInfo(BaseModel):
     language: str
     size_bytes: int
     line_count: int
+    eligible_for_analysis: bool = True
+    classification_reason: str = ""
     parser_used: str = "none"  # python_ast | tree_sitter | none
     imports: list[ImportSymbol] = Field(default_factory=list)
     functions: list[FunctionSymbol] = Field(default_factory=list)
@@ -103,6 +105,7 @@ class RepositoryContextMap(BaseModel):
     total_files: int
     skipped_files: int = 0
     skipped_secret_files: list[str] = Field(default_factory=list)
+    excluded_non_code_files: list[str] = Field(default_factory=list)
     primary_language: str | None = None
     languages: dict[str, int] = Field(default_factory=dict)
     frameworks: list[str] = Field(default_factory=list)
