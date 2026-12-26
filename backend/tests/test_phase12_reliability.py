@@ -321,3 +321,25 @@ def test_evidence_validator_merges_sql_injection_and_try_except_pass() -> None:
     assert swallow.severity == FindingSeverity.HIGH
     assert swallow.corroboration_count == 2
     assert swallow.verification_tier == VerificationTier.CONFIRMED
+
+
+def test_tree_sitter_tsx_ignores_bare_ampersand_but_keeps_real_errors() -> None:
+    from app.analyzers.tree_sitter_analyzer import analyze_js_ts_source
+
+    valid_tsx = (
+        "export function Demo() {\n"
+        '  return (\n'
+        '    <div>\n'
+        '      <h1>Terms & Conditions</h1>\n'
+        '      <img src="https://example.com/a.jpg?w=1080&q=80&fit=max" alt="x" />\n'
+        '      <p>Match & Submission Data</p>\n'
+        '    </div>\n'
+        '  );\n'
+        "}\n"
+    )
+    res_valid = analyze_js_ts_source(valid_tsx, "Demo.tsx", "tsx")
+    assert res_valid.syntax_errors == []
+
+    broken_tsx = "export function Broken() {\n  const x = ;\n  return <div>{x}</div>;\n}\n"
+    res_broken = analyze_js_ts_source(broken_tsx, "Broken.tsx", "tsx")
+    assert len(res_broken.syntax_errors) >= 1

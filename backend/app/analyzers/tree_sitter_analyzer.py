@@ -101,6 +101,29 @@ def _extract_js_ts_routes(source: str, file_path: str) -> list[RouteEndpoint]:
     return routes
 
 
+def _is_tsx_bare_ampersand_error(node, language: str, source_bytes: bytes) -> bool:
+    """Ignore tree-sitter-typescript's strict HTML-entity quirk for valid bare '&' in TSX.
+
+    TypeScript, SWC, esbuild, Babel, and Next.js all accept unescaped '&' inside JSX text
+    (e.g., `<h1>Terms & Conditions</h1>`) and quoted JSX attribute strings
+    (e.g., `<img src="https://example.com?a=1&b=2" />`), whereas tree-sitter-typescript
+    emits an ERROR node starting at '&'. Real syntax errors are never suppressed.
+    """
+    if language != "tsx" or node.parent is None:
+        return False
+    parent_type = node.parent.type
+    grandparent_type = node.parent.parent.type if node.parent.parent is not None else None
+    in_jsx_text = parent_type in {"jsx_element", "jsx_fragment"}
+    in_jsx_attr_string = parent_type == "string" and grandparent_type == "jsx_attribute"
+    if not (in_jsx_text or in_jsx_attr_string):
+        return False
+    err_text = _node_text(node, source_bytes)
+    if not err_text.startswith("&"):
+        return False
+    # If the span contains JSX/expression delimiters, a genuine syntax error may be inside it.
+    return not any(ch in err_text for ch in ("<", ">", "{", "}"))
+
+
 def analyze_js_ts_source(source: str, file_path: str, language: str) -> TreeSitterParseResult:
     """Analyze JavaScript, TypeScript, or TSX source via Tree-sitter."""
     result = TreeSitterParseResult()
@@ -116,6 +139,8 @@ def analyze_js_ts_source(source: str, file_path: str, language: str) -> TreeSitt
     seen_calls: set[str] = set()
     for node in _walk(root):
         if node.type == "ERROR":
+            if _is_tsx_bare_ampersand_error(node, language, source_bytes):
+                continue
             result.syntax_errors.append(
                 SyntaxIssue(
                     line=node.start_point[0] + 1,

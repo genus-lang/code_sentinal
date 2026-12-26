@@ -156,10 +156,20 @@ def classify_file(rel_posix: str) -> tuple[FileRole, str]:
     return "other", language
 
 
+def _read_source_text(path: Path) -> str:
+    """Decode source files handling UTF-16 LE/BE and UTF-8 BOMs cleanly."""
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="ignore")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
 def _parse_manifest(path: Path, rel_posix: str, kind: str) -> ManifestSummary:
     summary = ManifestSummary(file_path=rel_posix, kind=kind)
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        text = _read_source_text(path)
     except OSError:
         return summary
 
@@ -299,7 +309,7 @@ class RepositoryUnderstandingAgent:
                         test_dirs.add("/".join(parent_parts[: idx + 1]))
 
                 try:
-                    source = full_path.read_text(encoding="utf-8", errors="ignore")
+                    source = _read_source_text(full_path)
                 except OSError:
                     skipped_files += 1
                     continue
