@@ -131,13 +131,13 @@ class BugDetectionAgent:
                         line_start=idx,
                         line_end=idx,
                         category=FindingCategory.BUG,
-                        severity=FindingSeverity.HIGH,
+                        severity=FindingSeverity.MEDIUM,
                         confidence=0.92,
                         title="Empty catch block swallows errors silently",
                         description="Exceptions caught here are discarded with no logging, rethrow, or fallback handling.",
                         impact="Failures become invisible, making debugging and incident recovery difficult.",
                         evidence=stripped[:200],
-                        recommendation="Log the error with context, return a controlled error state, or rethrow.",
+                        recommendation="Log the error with context (e.g., console.warn) and preserve safe fallback behavior — only rethrow if the operation is critical.",
                     )
                 )
 
@@ -189,13 +189,13 @@ class BugDetectionAgent:
                         line_start=line_no,
                         line_end=line_no + 1,
                         category=FindingCategory.BUG,
-                        severity=FindingSeverity.HIGH,
+                        severity=FindingSeverity.MEDIUM,
                         confidence=0.92,
                         title="Empty catch block swallows errors silently",
                         description="Exceptions caught here are discarded with no logging, rethrow, or fallback handling.",
                         impact="Failures become invisible, making debugging difficult.",
                         evidence=match.group(0).replace("\n", " ")[:200],
-                        recommendation="Log the error with context, handle it explicitly, or rethrow.",
+                        recommendation="Log the error with context (e.g., console.warn) and preserve safe fallback behavior — only rethrow if the operation is critical.",
                     )
                 )
 

@@ -1,0 +1,18 @@
+{
+  "benchmark_name": "ts_error_handling",
+  "description": "Positive TypeScript error-handling benchmark case: detects silent empty catch blocks on supplementary API calls while producing no false positive when errors are logged.",
+  "repository_path": "benchmark/seeded_bugs/ts_error_handling",
+  "expected_findings": [
+    {
+      "id": "TS-EH-01",
+      "file": "calendar.ts",
+      "line_start": 11,
+      "line_end": 11,
+      "line_tolerance": 1,
+      "category": "BUG",
+      "expected_keywords": ["empty catch", "swallows errors", "catch"],
+      "severity": "MEDIUM",
+      "description": "Empty catch block silently discards supplementary API fetch error in fetchSupplementaryCalendar()"
+    }
+  ]
+}
