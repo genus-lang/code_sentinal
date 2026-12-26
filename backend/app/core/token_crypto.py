@@ -37,9 +37,22 @@ def _load_or_create_master_secret() -> bytes:
     return generated
 
 
-def _get_fernet() -> Fernet:
-    digest = hashlib.sha256(_load_or_create_master_secret()).digest()
+def _load_legacy_key_file_secret() -> bytes | None:
+    key_file = get_settings().storage_dir.parent / ".token_master_key"
+    if key_file.is_file():
+        data = key_file.read_bytes().strip()
+        if data:
+            return data
+    return None
+
+
+def _fernet_for_secret(secret: bytes) -> Fernet:
+    digest = hashlib.sha256(secret).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _get_fernet() -> Fernet:
+    return _fernet_for_secret(_load_or_create_master_secret())
 
 
 def encrypt_token(plain_token: str) -> str:
@@ -47,10 +60,19 @@ def encrypt_token(plain_token: str) -> str:
 
 
 def decrypt_token(encrypted_token: str) -> str | None:
+    raw = encrypted_token.encode("ascii")
     try:
-        return _get_fernet().decrypt(encrypted_token.encode("ascii")).decode("utf-8")
+        return _get_fernet().decrypt(raw).decode("utf-8")
     except (InvalidToken, ValueError):
-        return None
+        pass
+    # Read-only fallback for tokens encrypted with storage/.token_master_key before SECRET_KEY was set.
+    legacy_secret = _load_legacy_key_file_secret()
+    if legacy_secret is not None:
+        try:
+            return _fernet_for_secret(legacy_secret).decrypt(raw).decode("utf-8")
+        except (InvalidToken, ValueError):
+            return None
+    return None
 
 
 def generate_oauth_state() -> str:

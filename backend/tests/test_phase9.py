@@ -537,3 +537,62 @@ def test_github_issue_creation_batch_and_auto_pr(tmp_path: Path, monkeypatch: py
     assert body["commit_sha"] == "commit1"
 
     config_mod.get_settings.cache_clear()
+
+
+def test_github_connection_hides_undecryptable_token_and_maps_401(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.core.token_crypto import decrypt_token
+    from app.github.client import GitHubAPIError
+    from app.models.entities import GitHubConnection
+
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "repos"))
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
+    monkeypatch.setenv("SECRET_KEY", "current-secret-key-value-123456")
+    config_mod.get_settings.cache_clear()
+
+    test_engine = create_engine(
+        f"sqlite:///{tmp_path / 'test.db'}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    monkeypatch.setattr(session_mod, "engine", test_engine)
+    TestSession = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    monkeypatch.setattr(session_mod, "SessionLocal", TestSession)
+    session_mod.init_db()
+
+    # Insert a row encrypted with an unknown key -> decrypt_token returns None
+    with TestSession() as db:
+        db.add(
+            GitHubConnection(
+                github_user_id="1",
+                login="ghost",
+                auth_method="oauth_device",
+                scopes=["repo"],
+                encrypted_token="not-a-valid-fernet-token",  # noqa: S106
+            )
+        )
+        db.commit()
+
+    assert decrypt_token("not-a-valid-fernet-token") is None
+
+    app = create_app()
+    client = TestClient(app)
+
+    conn = client.get("/api/github/connection")
+    assert conn.status_code == 200
+    assert conn.json()["connected"] is False
+
+    # Revoked/expired GitHub token on /repos returns 401 (not 502)
+    monkeypatch.setenv("GITHUB_TOKEN", "gho_" + "ExpiredTokenExample")
+    config_mod.get_settings.cache_clear()
+    monkeypatch.setattr(
+        GitHubClient,
+        "list_user_repositories",
+        lambda _self, per_page=100, page=1: (_ for _ in ()).throw(
+            GitHubAPIError("GitHub API returned HTTP 401 for GET /user/repos.")
+        ),
+    )
+    repos = client.get("/api/github/repos")
+    assert repos.status_code == 401
+    assert "expired" in repos.json()["detail"].lower()
+
+    config_mod.get_settings.cache_clear()

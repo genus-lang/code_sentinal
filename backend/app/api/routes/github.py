@@ -60,9 +60,12 @@ router = APIRouter(prefix="/github", tags=["github"])
 
 
 def _get_active_connection(db: Session) -> GitHubConnection | None:
-    return db.scalars(
+    conn = db.scalars(
         select(GitHubConnection).order_by(GitHubConnection.connected_at.desc())
     ).first()
+    if conn is not None and not decrypt_token(conn.encrypted_token):
+        return None
+    return conn
 
 
 def resolve_github_token(db: Session) -> str | None:
@@ -373,6 +376,11 @@ def list_linked_github_repos(
     try:
         raw_repos = client.list_user_repositories(per_page=100, page=1)
     except GitHubAPIError as exc:
+        if "HTTP 401" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Your GitHub authorization expired or was revoked. Please disconnect and reconnect your GitHub account.",
+            ) from exc
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
     query = q.strip().lower()
