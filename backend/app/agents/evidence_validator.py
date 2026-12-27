@@ -149,6 +149,8 @@ def dedup_key(f: FindingSchema) -> tuple[str, int, str]:
         canonical = "command_injection"
     elif "md5" in title_l or "sha1" in title_l or "cwe-327" in title_l:
         canonical = "weak_crypto"
+    elif "hardcoded secret" in title_l or "gitleaks:" in title_l or "cwe-798" in title_l:
+        canonical = "hardcoded_secret"
     else:
         canonical = f.title.strip().lower()[:60]
     return (f.file, f.line_start, canonical)

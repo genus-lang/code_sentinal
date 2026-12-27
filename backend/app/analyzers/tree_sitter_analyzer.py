@@ -155,7 +155,12 @@ def analyze_js_ts_source(source: str, file_path: str, language: str) -> TreeSitt
             names: list[str] = []
             named = re.search(r"\{([^}]+)\}", text)
             if named:
-                names.extend(n.strip().split(" as ")[0].strip() for n in named.group(1).split(",") if n.strip())
+                # Use the local bound alias (`Foo as Bar` -> `Bar`) so dead-code analysis checks actual usages.
+                names.extend(
+                    re.split(r"\s+as\s+", n.strip())[-1].strip()
+                    for n in named.group(1).split(",")
+                    if n.strip()
+                )
             default_match = re.match(r"import\s+([A-Za-z_$][\w$]*)", text)
             if default_match and default_match.group(1) not in {"type"}:
                 names.append(default_match.group(1))

@@ -832,3 +832,52 @@ def test_placeholder_marker_detection_ignores_css_jsx_and_vars(tmp_path: Path) -
     assert any("fixme" in t for t in bill_titles)
     assert any("placeholder" in t for t in bill_titles)
     assert any("not implemented" in t for t in bill_titles)
+
+
+def test_aliased_ts_imports_and_secret_corroboration(tmp_path: Path) -> None:
+    from app.analyzers.tree_sitter_analyzer import analyze_js_ts_source
+
+    ts_src = (
+        "import { v2 as cloudinary } from 'cloudinary';\n"
+        "import { Tooltip as RechartsTooltip, UnusedIcon } from 'recharts';\n"
+        "cloudinary.config({});\n"
+        "export const Chart = () => <RechartsTooltip />;\n"
+    )
+    parsed = analyze_js_ts_source(ts_src, "Chart.tsx", "tsx")
+    all_imported = [n for imp in parsed.imports for n in imp.names]
+    assert "cloudinary" in all_imported
+    assert "v2" not in all_imported
+    assert "RechartsTooltip" in all_imported
+    assert "Tooltip" not in all_imported
+    assert "UnusedIcon" in all_imported
+
+    # SECURITY_AGENT + GITLEAKS on the same line merge into 1 corroborated finding.
+    raw = [
+        FindingSchema(
+            file="firebase.ts",
+            line_start=8,
+            line_end=8,
+            category=FindingCategory.SECURITY,
+            severity=FindingSeverity.CRITICAL,
+            confidence=0.97,
+            title="Hardcoded secret exposed: Google API Key (CWE-798)",
+            description="Matched Google API Key.",
+            detection_sources=["SECURITY_AGENT"],
+        ),
+        FindingSchema(
+            file="firebase.ts",
+            line_start=8,
+            line_end=8,
+            category=FindingCategory.SECURITY,
+            severity=FindingSeverity.CRITICAL,
+            confidence=0.95,
+            title="[gitleaks:gcp-api-key] Hardcoded secret detected",
+            description="Gitleaks matched gcp-api-key.",
+            detection_sources=["GITLEAKS"],
+        ),
+    ]
+    validated, summary = EvidenceValidator().validate(raw)
+    assert summary.after_dedup == 1
+    assert summary.corroborated_multi_source == 1
+    assert validated[0].corroboration_count == 2
+    assert validated[0].validation_decision == "CONFIRMED_CORROBORATED"

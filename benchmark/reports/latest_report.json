@@ -1,6 +1,6 @@
 {
   "benchmark_name": "ecommerce_mini",
-  "timestamp": "2026-12-26T14:57:39.388890Z",
+  "timestamp": "2026-12-27T15:37:27.727696Z",
   "total_ground_truth": 10,
   "total_reported_findings": 12,
   "true_positives": 10,
@@ -19,7 +19,7 @@
   "patch_success_rate": 0.3333,
   "test_pass_rate": 0.0,
   "regression_rate": 0.0,
-  "average_review_time_seconds": 3.016,
+  "average_review_time_seconds": 2.985,
   "estimated_cost_usd": 0.0,
   "matched_ids": [
     "GT-01",
