@@ -570,3 +570,32 @@ def test_llm_findings_tag_provenance_cap_confidence_and_filter_env_tokens() -> N
     sample_hardcoded = "const API_SECRET = 's9K2mP8qR4tW7yZ1xC3vB5nN';\n"
     sec_real = SecurityReviewAgent()._scan_secrets(sample_hardcoded, "config.ts")
     assert len(sec_real) == 1
+
+    # Negative case: recycled Authorization/pat evidence attributed to JWT auth middleware lines must be rejected.
+    middleware_src = (
+        "const pat = process.env.GITHUB_PAT;\n"
+        "app.post('/api/:collection', async (req, res) => {\n"
+        "  if (collection !== 'messages') {\n"
+        "    return authenticateToken(req, res, async () => {\n"
+        "      const docRef = await db.collection(collection).add(req.body);\n"
+        "      res.status(201).json({ id: docRef.id });\n"
+        "    });\n"
+        "  }\n"
+        "});\n"
+    )
+    recycled_payload = {
+        "findings": [
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 4,
+                "line_end": 5,
+                "category": "SECURITY",
+                "severity": "CRITICAL",
+                "confidence": 1.0,
+                "title": "Insecure API Token Usage",
+                "description": "Token exposed in request headers.",
+                "evidence": "Line 4: `Authorization: `bearer ${pat}`",
+            }
+        ]
+    }
+    assert _validate_llm_findings(recycled_payload, "backend/src/index.ts", 9, source_text=middleware_src) == []
