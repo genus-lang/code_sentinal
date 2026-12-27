@@ -671,3 +671,59 @@ def test_llm_error_handling_grounding_checks_enclosing_try_catch() -> None:
     assert res[0].line_start == 18
     assert res[0].detection_sources == ["AI_LLM_REVIEW"]
     assert res[0].confidence <= 0.72
+
+
+def test_llm_public_api_request_pat_exposure_false_positive_rejected() -> None:
+    from app.agents.ai_auditor_agent import _validate_llm_findings
+
+    public_graphql = (
+        "app.post('/api/stats/leetcode/graphql', async (req, res) => {\n"
+        "  try {\n"
+        "    const { username } = req.body;\n"
+        "    const response = await axios.post(\n"
+        "      'https://leetcode.com/graphql',\n"
+        "      { query, variables: { username } },\n"
+        "      { headers: { 'Content-Type': 'application/json', 'Referer': 'https://leetcode.com' } }\n"
+        "    );\n"
+        "    res.json(response.data);\n"
+        "  } catch (error: any) {\n"
+        "    res.status(500).json({ error: error.message });\n"
+        "  }\n"
+        "});\n"
+        "app.get('/admin/users', async (req, res) => {\n"
+        "  const rows = await db.collection('users').get();\n"
+        "  res.json(rows);\n"
+        "});\n"
+    )
+    payload = {
+        "findings": [
+            # 1. Public unauthenticated LeetCode request falsely accused of exposing a PAT -> MUST be rejected
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 4,
+                "line_end": 8,
+                "category": "SECURITY",
+                "severity": "HIGH",
+                "confidence": 0.9,
+                "title": "Insecure API Call",
+                "description": "This external request exposes a PAT.",
+                "evidence": "headers: { 'Content-Type': 'application/json', 'Referer': 'https://leetcode.com' }",
+            },
+            # 2. Genuine 'missing authentication' finding on /admin/users -> MUST be kept!
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 14,
+                "line_end": 17,
+                "category": "SECURITY",
+                "severity": "HIGH",
+                "confidence": 0.85,
+                "title": "Missing authentication on admin route",
+                "description": "Route exposes user records without authentication.",
+                "evidence": "app.get('/admin/users', ...)",
+            },
+        ]
+    }
+    res = _validate_llm_findings(payload, "backend/src/index.ts", len(public_graphql.splitlines()), source_text=public_graphql)
+    assert len(res) == 1
+    assert res[0].line_start == 14
+    assert res[0].detection_sources == ["AI_LLM_REVIEW"]

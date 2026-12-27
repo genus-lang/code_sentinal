@@ -940,6 +940,20 @@ def _is_grounded_llm_error_handling_false_positive(
     return _is_line_inside_try_catch(source_text, file_path, line_start)
 
 
+_MISSING_AUTH_RE = re.compile(
+    r"\b(?:missing|no|without|lacks?)\s+(?:auth|authentication|authorization|token|login)\b",
+    re.IGNORECASE,
+)
+_CREDENTIAL_EXPOSURE_CLAIM_RE = re.compile(
+    r"\b(?:pat|personal access token|api token|bearer|hardcoded|exposed secret|secret exposure|credential exposure|token exposure|api key)\b",
+    re.IGNORECASE,
+)
+_CREDENTIAL_PRESENT_IN_CODE_RE = re.compile(
+    r"\b(?:authorization|bearer|token|pat|api[_-]?key|x-api-key|secret|password|passwd|cookie|credential|client[_-]?secret)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_grounded_llm_security_false_positive(
     title: str,
     description: str,
@@ -949,16 +963,25 @@ def _is_grounded_llm_security_false_positive(
     line_end: int,
     env_vars: set[str],
 ) -> bool:
-    """Reject obvious LLM hallucinations on auth headers / env-loaded tokens."""
+    """Reject obvious LLM hallucinations on auth headers, env-loaded tokens, and public unauthenticated calls."""
     if not source_lines:
         return False
-    combined = f"{title} {description} {evidence}".lower()
-    if not any(kw in combined for kw in _TOKEN_CLAIM_KEYWORDS):
+    combined = f"{title} {description} {evidence}"
+    combined_l = combined.lower()
+    if not any(kw in combined_l for kw in _TOKEN_CLAIM_KEYWORDS) and not _CREDENTIAL_EXPOSURE_CLAIM_RE.search(combined):
         return False
 
-    lo = max(0, line_start - 3)
-    hi = min(len(source_lines), line_end + 2)
+    lo = max(0, line_start - 4)
+    hi = min(len(source_lines), line_end + 4)
     window_text = "\n".join(source_lines[lo:hi])
+
+    # Never drop legitimate "missing authentication / authorization" findings.
+    if _MISSING_AUTH_RE.search(f"{title} {description}"):
+        return False
+
+    # Claiming PAT/token/secret exposure on a public request that contains zero credentials or auth headers.
+    if _CREDENTIAL_EXPOSURE_CLAIM_RE.search(combined) and not _CREDENTIAL_PRESENT_IN_CODE_RE.search(window_text):
+        return True
 
     # Hallucinated Authorization header where the actual lines contain no Authorization header or token variable.
     if "authorization:" in evidence.lower() and "authorization" not in window_text.lower():
@@ -973,7 +996,7 @@ def _is_grounded_llm_security_false_positive(
     # Direct inline `process.env.X` / `os.getenv(...)` in the flagged window without a hardcoded literal claim.
     return bool(
         ("process.env." in window_text or "os.getenv(" in window_text or "os.environ" in window_text)
-        and "hardcod" in combined
+        and "hardcod" in combined_l
     )
 
 
