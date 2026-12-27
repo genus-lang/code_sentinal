@@ -852,6 +852,94 @@ def _extract_env_sourced_vars(source_text: str) -> set[str]:
     return names
 
 
+_MISSING_ERROR_HANDLING_RE = re.compile(
+    r"without error handling|no error handling|missing error handling|"
+    r"missing try[/ -]?catch|not wrapped in (?:a )?try|unhandled (?:promise )?rejection|"
+    r"does not (?:include|have) error handling|do not include error handling|"
+    r"lacks error handling",
+    re.IGNORECASE,
+)
+
+
+def _is_line_inside_try_catch(source_text: str, file_path: str, line_no: int) -> bool:
+    """AST-based check: return True if `line_no` (1-indexed) is inside a try/catch or try/except body."""
+    if not source_text or line_no < 1:
+        return False
+
+    ext = Path(file_path).suffix.lower()
+    lines = source_text.splitlines()
+    # Inline promise rejection handler `.catch(...)` on or right after the call.
+    win_start = max(0, line_no - 1)
+    win_end = min(len(lines), line_no + 4)
+    if ".catch(" in "\n".join(lines[win_start:win_end]):
+        return True
+
+    if ext == ".py":
+        try:
+            tree = ast.parse(source_text)
+        except SyntaxError:
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try) and node.handlers:
+                for stmt in node.body:
+                    s_start = getattr(stmt, "lineno", 0)
+                    s_end = getattr(stmt, "end_lineno", s_start)
+                    if s_start <= line_no <= s_end:
+                        return True
+        return False
+
+    lang_map = {
+        ".js": "javascript",
+        ".mjs": "javascript",
+        ".cjs": "javascript",
+        ".jsx": "javascript",
+        ".ts": "typescript",
+        ".mts": "typescript",
+        ".cts": "typescript",
+        ".tsx": "tsx",
+    }
+    lang = lang_map.get(ext)
+    if not lang:
+        return False
+
+    from app.analyzers.tree_sitter_analyzer import _get_parser
+
+    parser = _get_parser(lang)
+    if parser is None:
+        return False
+
+    target_row = line_no - 1
+    tree = parser.parse(source_text.encode("utf-8", errors="ignore"))
+
+    def _contains_try_with_catch(node) -> bool:
+        if node.type == "try_statement":
+            body = node.child_by_field_name("body")
+            handler = node.child_by_field_name("handler")
+            if body is not None and handler is not None and body.start_point[0] <= target_row <= body.end_point[0]:
+                return True
+        for child in node.children:
+            if child.start_point[0] <= target_row <= child.end_point[0] and _contains_try_with_catch(child):
+                return True
+        return False
+
+    return _contains_try_with_catch(tree.root_node)
+
+
+def _is_grounded_llm_error_handling_false_positive(
+    title: str,
+    description: str,
+    evidence: str,
+    source_text: str,
+    file_path: str,
+    line_start: int,
+) -> bool:
+    """Reject LLM claims of 'missing error handling' when the line is already inside a try/catch."""
+    combined = f"{title} {description} {evidence}"
+    if not _MISSING_ERROR_HANDLING_RE.search(combined):
+        return False
+    return _is_line_inside_try_catch(source_text, file_path, line_start)
+
+
 def _is_grounded_llm_security_false_positive(
     title: str,
     description: str,
@@ -944,6 +1032,16 @@ def _validate_llm_findings(
             line_start=line_start,
             line_end=line_end,
             env_vars=env_vars,
+        ):
+            continue
+
+        if _is_grounded_llm_error_handling_false_positive(
+            title=title,
+            description=description,
+            evidence=evidence,
+            source_text=source_text,
+            file_path=expected_file,
+            line_start=line_start,
         ):
             continue
 

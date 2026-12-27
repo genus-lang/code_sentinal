@@ -599,3 +599,75 @@ def test_llm_findings_tag_provenance_cap_confidence_and_filter_env_tokens() -> N
         ]
     }
     assert _validate_llm_findings(recycled_payload, "backend/src/index.ts", 9, source_text=middleware_src) == []
+
+
+def test_llm_error_handling_grounding_checks_enclosing_try_catch() -> None:
+    from app.agents.ai_auditor_agent import _validate_llm_findings
+
+    ts_code = (
+        "app.post('/api/github', async (req, res) => {\n"
+        "  try {\n"
+        "    const query = `query { user { name } }`;\n"
+        "    const response = await axios.post('https://api.github.com/graphql', { query });\n"
+        "    let totalStars = 0;\n"
+        "    try {\n"
+        "      const starsRes = await axios.post('https://api.github.com/graphql', { query });\n"
+        "      totalStars = starsRes.data.stars;\n"
+        "    } catch (e) {\n"
+        "      console.error('Failed to compute total stars');\n"
+        "    }\n"
+        "    res.json({ data: response.data, totalStars });\n"
+        "  } catch (error: any) {\n"
+        "    res.status(500).json({ error: error.message });\n"
+        "  }\n"
+        "});\n"
+        "app.get('/unguarded', async (req, res) => {\n"
+        "  const data = await axios.get('https://example.com');\n"
+        "  res.json(data.data);\n"
+        "});\n"
+    )
+    payload = {
+        "findings": [
+            # 1. Outer try/catch covers line 4 -> MUST be rejected
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 4,
+                "line_end": 4,
+                "category": "BUG",
+                "severity": "HIGH",
+                "confidence": 0.9,
+                "title": "Axios request without error handling",
+                "description": "The axios.post call lacks error handling.",
+                "evidence": "The `axios.post` calls in lines 4 and 7 do not include error handling.",
+            },
+            # 2. Inner try/catch covers line 7 -> MUST be rejected
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 7,
+                "line_end": 7,
+                "category": "BUG",
+                "severity": "MEDIUM",
+                "confidence": 0.9,
+                "title": "Axios request without error handling",
+                "description": "Missing try/catch around axios.post.",
+                "evidence": "await axios.post(...)",
+            },
+            # 3. Truly unguarded axios.get on line 18 -> MUST be kept!
+            {
+                "file": "backend/src/index.ts",
+                "line_start": 18,
+                "line_end": 18,
+                "category": "BUG",
+                "severity": "HIGH",
+                "confidence": 0.9,
+                "title": "Axios request without error handling",
+                "description": "No error handling around axios.get.",
+                "evidence": "const data = await axios.get('https://example.com');",
+            },
+        ]
+    }
+    res = _validate_llm_findings(payload, "backend/src/index.ts", len(ts_code.splitlines()), source_text=ts_code)
+    assert len(res) == 1
+    assert res[0].line_start == 18
+    assert res[0].detection_sources == ["AI_LLM_REVIEW"]
+    assert res[0].confidence <= 0.72
