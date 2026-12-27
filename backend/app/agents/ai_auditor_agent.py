@@ -93,10 +93,16 @@ _NODE_BUILTINS: frozenset[str] = frozenset(
     }
 )
 
-_TODO_RE = re.compile(
-    r"(?:(?:#|//|/\*|\*)\s*|['\"]{1,3}\s*)(TODO|FIXME|HACK|XXX|PLACEHOLDER)\b[:\s-]*(.*)",
+_COMMENT_MARKER_RE = re.compile(
+    r"(?:^|\s)(?:#|//|/\*+|\*+)\s*(TODO|FIXME|HACK|XXX)\b[:\s-]*(.*)"
+    r"|(?:^|\s)(?:#|//|/\*+|\*+)\s*(PLACEHOLDER)\s*(?:[:\-]\s*(.*)|\b(implementation|logic|code|body|function|stub|handler)\b(.*))",
     re.IGNORECASE,
 )
+_DOCSTRING_MARKER_RE = re.compile(
+    r"^\s*(TODO|FIXME|HACK|XXX)\b[:\s-]*(.*)",
+    re.IGNORECASE,
+)
+_TODO_RE = _COMMENT_MARKER_RE
 _JS_NOT_IMPL_RE = re.compile(r"throw\s+new\s+Error\s*\(\s*['\"][^'\"]*not\s+implemented", re.IGNORECASE)
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options", "request"})
 _HTTP_CLIENTS = frozenset({"requests", "httpx"})
@@ -346,28 +352,109 @@ class AICodeQualityAuditor:
         )
 
     def _check_todo_placeholders(self, source: str, file_path: str) -> list[FindingSchema]:
+        """Detect TODO/FIXME/HACK/XXX/PLACEHOLDER markers inside real comments & Python docstrings only.
+
+        Never matches CSS variants (`placeholder:text-muted-foreground`), JSX attributes
+        (`placeholder="Search..."`), variable names (`const placeholder = ...`), or CSS `::placeholder`.
+        """
         findings: list[FindingSchema] = []
-        for idx, line in enumerate(source.splitlines(), start=1):
-            match = _TODO_RE.search(line)
-            if not match:
-                continue
-            tag = match.group(1).upper()
-            note = (match.group(2) or "").strip()
+        seen: set[tuple[int, str]] = set()
+        lines = source.splitlines()
+        ext = Path(file_path).suffix.lower()
+
+        def _record(line_no: int, tag: str, note: str) -> None:
+            tag_u = tag.upper()
+            if (line_no, tag_u) in seen:
+                return
+            seen.add((line_no, tag_u))
+            evidence = lines[line_no - 1].strip()[:200] if 0 < line_no <= len(lines) else note[:200]
             findings.append(
                 FindingSchema(
                     file=file_path,
-                    line_start=idx,
-                    line_end=idx,
+                    line_start=line_no,
+                    line_end=line_no,
                     category=FindingCategory.AI_QUALITY,
-                    severity=FindingSeverity.INFO if tag == "TODO" else FindingSeverity.LOW,
+                    severity=FindingSeverity.INFO if tag_u == "TODO" else FindingSeverity.LOW,
                     confidence=0.90,
-                    title=f"Incomplete implementation marker ({tag})",
-                    description=f"Found {tag} comment indicating unfinished or temporary logic{': ' + note if note else '.'}",
+                    title=f"Incomplete implementation marker ({tag_u})",
+                    description=f"Found {tag_u} comment indicating unfinished or temporary logic{': ' + note if note else '.'}",
                     impact="Placeholder or temporary code may represent missing requirements or unhandled edge cases.",
-                    evidence=line.strip()[:200],
+                    evidence=evidence,
                     recommendation="Complete the implementation or convert into a tracked issue before merging.",
                 )
             )
+
+        def _scan_comment_text(comment_text: str, start_line: int) -> None:
+            for offset, ln in enumerate(comment_text.splitlines()):
+                match = _COMMENT_MARKER_RE.search(ln)
+                if not match:
+                    continue
+                if match.group(1):
+                    tag = match.group(1)
+                    note = (match.group(2) or "").strip()
+                else:
+                    tag = match.group(3)
+                    note = ((match.group(4) or "") or f"{match.group(5) or ''} {match.group(6) or ''}").strip()
+                _record(start_line + offset, tag, note)
+
+        if ext in {".py", ".pyi"}:
+            import io
+            import tokenize
+
+            try:
+                for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+                    if tok.type == tokenize.COMMENT:
+                        _scan_comment_text(tok.string, tok.start[0])
+            except (tokenize.TokenError, IndentationError):
+                pass
+            try:
+                tree = ast.parse(source)
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        doc_node = (
+                            node.body[0]
+                            if node.body
+                            and isinstance(node.body[0], ast.Expr)
+                            and isinstance(node.body[0].value, ast.Constant)
+                            and isinstance(node.body[0].value.value, str)
+                            else None
+                        )
+                        if doc_node is not None:
+                            doc_text = doc_node.value.value
+                            for offset, ln in enumerate(doc_text.splitlines()):
+                                dm = _DOCSTRING_MARKER_RE.match(ln)
+                                if dm:
+                                    _record(doc_node.lineno + offset, dm.group(1), (dm.group(2) or "").strip())
+            except SyntaxError:
+                pass
+            return findings
+
+        lang_map = {
+            ".js": "javascript",
+            ".mjs": "javascript",
+            ".cjs": "javascript",
+            ".jsx": "javascript",
+            ".ts": "typescript",
+            ".mts": "typescript",
+            ".cts": "typescript",
+            ".tsx": "tsx",
+        }
+        lang = lang_map.get(ext)
+        if lang:
+            from app.analyzers.tree_sitter_analyzer import _get_parser, _node_text, _walk
+
+            parser = _get_parser(lang)
+            if parser is not None:
+                source_bytes = source.encode("utf-8", errors="ignore")
+                tree = parser.parse(source_bytes)
+                for node in _walk(tree.root_node):
+                    if node.type == "comment":
+                        _scan_comment_text(_node_text(node, source_bytes), node.start_point[0] + 1)
+                return findings
+
+        # Fallback for other languages: only inspect comment-prefixed lines (never quoted strings).
+        for idx, line in enumerate(lines, start=1):
+            _scan_comment_text(line, idx)
         return findings
 
     def _audit_python_quality(self, source: str, pf: ParsedFileInfo) -> list[FindingSchema]:

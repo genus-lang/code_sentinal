@@ -789,3 +789,46 @@ def test_llm_public_api_request_pat_exposure_false_positive_rejected() -> None:
     assert len(res) == 1
     assert res[0].line_start == 14
     assert res[0].detection_sources == ["AI_LLM_REVIEW"]
+
+
+def test_placeholder_marker_detection_ignores_css_jsx_and_vars(tmp_path: Path) -> None:
+    from app.agents.ai_auditor_agent import AICodeQualityAuditor
+
+    negative_tsx = (
+        '"use client";\n'
+        'import * as React from "react";\n'
+        'const placeholder = "Search commands...";\n'
+        "export function CommandInput({ className }: { className?: string }) {\n"
+        '  const css = "input::placeholder { color: gray; }";\n'
+        "  // Style the input placeholder text subtly\n"
+        "  return (\n"
+        "    <input\n"
+        '      placeholder="Enter your email"\n'
+        '      className={`placeholder:text-muted-foreground ${className ?? ""} ${css} ${placeholder}`}\n'
+        "    />\n"
+        "  );\n"
+        "}\n"
+    )
+    (tmp_path / "command.tsx").write_text(negative_tsx, encoding="utf-8")
+
+    positive_ts = (
+        "// TODO: implement authentication\n"
+        "/* FIXME: handle expired session */\n"
+        "// PLACEHOLDER: wire real billing API\n"
+        "export function charge() {\n"
+        '  throw new Error("Not implemented");\n'
+        "}\n"
+    )
+    (tmp_path / "billing.ts").write_text(positive_ts, encoding="utf-8")
+
+    ctx = RepositoryUnderstandingAgent().analyze(tmp_path, "placeholder-bench")
+    findings, _, _ = AICodeQualityAuditor().analyze(tmp_path, ctx, use_llm=False)
+
+    cmd_findings = [f for f in findings if f.file == "command.tsx" and "incomplete implementation" in f.title.lower()]
+    assert cmd_findings == []
+
+    bill_titles = [f.title.lower() for f in findings if f.file == "billing.ts"]
+    assert any("todo" in t for t in bill_titles)
+    assert any("fixme" in t for t in bill_titles)
+    assert any("placeholder" in t for t in bill_titles)
+    assert any("not implemented" in t for t in bill_titles)
