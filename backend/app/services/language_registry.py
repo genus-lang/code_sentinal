@@ -54,6 +54,7 @@ def get_language_capabilities() -> list[LanguageCapability]:
     pytest_ok = _tool_available("pytest", "pytest")
     semgrep_ok = _tool_available("semgrep")
     gitleaks_ok = _tool_available("gitleaks")
+    osv_ok = _tool_available("osv-scanner")
     eslint_ok = _tool_available("eslint")
     tsc_ok = _tool_available("tsc")
     clang_tidy_ok = _tool_available("clang-tidy")
@@ -83,6 +84,7 @@ def get_language_capabilities() -> list[LanguageCapability]:
                 ToolProbe(name="pytest", available=pytest_ok),
                 ToolProbe(name="semgrep", available=semgrep_ok),
                 ToolProbe(name="gitleaks", available=gitleaks_ok),
+                ToolProbe(name="osv-scanner", available=osv_ok),
             ],
             notes="Primary fully supported language via stdlib AST + Ruff + Bandit + Vulture + deterministic fixers.",
         ),
@@ -104,6 +106,7 @@ def get_language_capabilities() -> list[LanguageCapability]:
                 ToolProbe(name="tsc", available=tsc_ok),
                 ToolProbe(name="semgrep", available=semgrep_ok),
                 ToolProbe(name="gitleaks", available=gitleaks_ok),
+                ToolProbe(name="osv-scanner", available=osv_ok),
             ],
             notes="Tree-sitter parsing, heuristic bug/security checks, secret scanning, and AI quality audit supported.",
         ),
@@ -124,6 +127,7 @@ def get_language_capabilities() -> list[LanguageCapability]:
                 ToolProbe(name="eslint", available=eslint_ok),
                 ToolProbe(name="semgrep", available=semgrep_ok),
                 ToolProbe(name="gitleaks", available=gitleaks_ok),
+                ToolProbe(name="osv-scanner", available=osv_ok),
             ],
             notes="Tree-sitter parsing, heuristic bug/security checks, secret scanning, and AI quality audit supported.",
         ),

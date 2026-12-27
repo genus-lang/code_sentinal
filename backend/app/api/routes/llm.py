@@ -19,7 +19,7 @@ router = APIRouter(prefix="/llm", tags=["llm"])
 
 
 class LLMModeUpdateRequest(BaseModel):
-    mode: Literal["cloud", "ollama"]
+    mode: Literal["cloud", "groq", "ollama"]
     ollama_model: str | None = Field(default=None, max_length=120)
     ollama_base_url: str | None = Field(default=None, max_length=300)
 
@@ -31,12 +31,14 @@ class OllamaProbePayload(BaseModel):
 
 
 class LLMStatusResponse(BaseModel):
-    active_mode: Literal["cloud", "ollama"]
+    active_mode: Literal["cloud", "groq", "ollama"]
     active_provider: str | None
     active_model: str | None
     cloud_configured: bool
     cloud_provider: str | None
     cloud_model: str | None
+    groq_configured: bool = False
+    groq_model: str | None = None
     ollama_base_url: str
     ollama_model: str
     ollama: OllamaProbePayload
@@ -50,10 +52,15 @@ def _build_status() -> LLMStatusResponse:
     cloud_ok = base.llm_enabled
     cloud_provider = base.llm_provider if cloud_ok else None
     cloud_model = base.llm_model if cloud_ok else None
+    groq_ok = base.groq_enabled
+    groq_model = base.groq_model if groq_ok else base.groq_model
 
     if prefs.mode == "ollama":
         active_provider = "ollama"
         active_model = prefs.ollama_model
+    elif prefs.mode == "groq":
+        active_provider = "groq" if groq_ok else None
+        active_model = groq_model if groq_ok else None
     else:
         active_provider = cloud_provider
         active_model = cloud_model
@@ -65,6 +72,8 @@ def _build_status() -> LLMStatusResponse:
         cloud_configured=cloud_ok,
         cloud_provider=cloud_provider,
         cloud_model=cloud_model,
+        groq_configured=groq_ok,
+        groq_model=groq_model,
         ollama_base_url=prefs.ollama_base_url,
         ollama_model=prefs.ollama_model,
         ollama=OllamaProbePayload(**probe),

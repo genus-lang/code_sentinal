@@ -396,6 +396,93 @@ def run_npm_audit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSt
     )
 
 
+def run_osv_scanner(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatus]:
+    """Run Google OSV-Scanner across all detected lockfiles/manifests and normalize into FindingSchema."""
+    bin_path = shutil.which("osv-scanner")
+    if not bin_path:
+        return [], ToolExecutionStatus(
+            tool="osv-scanner",
+            available=False,
+            ran=False,
+            error="osv-scanner is not installed on PATH.",
+        )
+
+    version = _get_version([bin_path])
+    cmd = [bin_path, "scan", "--format", "json", "--recursive", str(repo_root)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        raw_out = (proc.stdout or "").strip()
+        payload = json.loads(raw_out) if raw_out.startswith("{") else {}
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        return [], ToolExecutionStatus(
+            tool="osv-scanner",
+            available=True,
+            ran=False,
+            version=version,
+            error=str(exc)[:250],
+        )
+
+    findings: list[FindingSchema] = []
+    results = payload.get("results") or []
+    if isinstance(results, list):
+        for res in results:
+            if not isinstance(res, dict):
+                continue
+            source_info = res.get("source") or {}
+            rel_file = _to_rel_posix(str(source_info.get("path") or "dependencies"), repo_root)
+            for pkg_entry in res.get("packages") or []:
+                if not isinstance(pkg_entry, dict):
+                    continue
+                pkg_meta = pkg_entry.get("package") or {}
+                pkg_name = str(pkg_meta.get("name") or "unknown")
+                pkg_ver = str(pkg_meta.get("version") or "?")
+                for vuln in pkg_entry.get("vulnerabilities") or []:
+                    if not isinstance(vuln, dict):
+                        continue
+                    vid = str(vuln.get("id") or "OSV")
+                    summary = str(vuln.get("summary") or vuln.get("details") or "Known dependency vulnerability").strip()
+                    db_spec = vuln.get("database_specific") or {}
+                    sev_raw = str(db_spec.get("severity") or "MEDIUM").upper()
+                    severity = {
+                        "CRITICAL": FindingSeverity.CRITICAL,
+                        "HIGH": FindingSeverity.HIGH,
+                        "MODERATE": FindingSeverity.MEDIUM,
+                        "MEDIUM": FindingSeverity.MEDIUM,
+                        "LOW": FindingSeverity.LOW,
+                    }.get(sev_raw, FindingSeverity.MEDIUM)
+                    findings.append(
+                        FindingSchema(
+                            file=rel_file,
+                            line_start=1,
+                            line_end=1,
+                            category=FindingCategory.SECURITY,
+                            severity=severity,
+                            confidence=0.95,
+                            title=f"[osv:{vid}] Vulnerable dependency '{pkg_name}@{pkg_ver}'",
+                            description=summary[:600],
+                            impact="Known vulnerability in a third-party dependency may allow exploitation.",
+                            evidence=f"OSV-Scanner matched {vid} in {pkg_name}@{pkg_ver} ({rel_file})",
+                            recommendation=f"Upgrade '{pkg_name}' to a patched version referenced by {vid}.",
+                            detection_sources=["OSV_SCANNER"],
+                        )
+                    )
+
+    return findings, ToolExecutionStatus(
+        tool="osv-scanner",
+        available=True,
+        ran=True,
+        version=version,
+        findings_count=len(findings),
+    )
+
+
 def looks_like_placeholder(value: str) -> bool:
     lower = value.strip().lower()
     if not lower or len(lower) < 4:

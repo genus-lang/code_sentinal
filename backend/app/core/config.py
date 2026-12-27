@@ -66,6 +66,15 @@ class Settings(BaseSettings):
     llm_max_files_per_review: int = 10
     llm_temperature: float = 0.1
 
+    # Optional Groq fast-inference provider (OpenAI-compatible free tier)
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+
+    @property
+    def groq_enabled(self) -> bool:
+        return bool(self.groq_api_key.strip())
+
     @property
     def llm_enabled(self) -> bool:
         return self.llm_provider.lower() not in {"", "disabled", "none"} and bool(self.llm_api_key.strip())

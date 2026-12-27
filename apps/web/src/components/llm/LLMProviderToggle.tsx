@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Cloud, Cpu, RefreshCw } from "lucide-react";
+import { Cloud, Cpu, RefreshCw, Zap } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import type { LLMMode, LLMStatusResponse } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
@@ -54,19 +54,25 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
       setOllamaUrl(next.ollama_base_url);
       onChange?.(next);
       toast({
-        tone: "success",
+        tone: mode === "groq" && !next.groq_configured ? "info" : "success",
         title:
           mode === "ollama"
             ? `Switched to Ollama (${next.ollama_model})`
-            : `Switched to ${next.cloud_provider ? next.cloud_provider.toUpperCase() : "Cloud LLM"}`,
+            : mode === "groq"
+              ? `Switched to Groq (${next.groq_model ?? "llama-3.3-70b-versatile"})`
+              : `Switched to ${next.cloud_provider ? next.cloud_provider.toUpperCase() : "Cloud LLM"}`,
         description:
           mode === "ollama"
             ? next.ollama.running
               ? "Running locally — 0 cloud tokens used."
               : "Saved, but Ollama daemon is currently offline."
-            : next.cloud_configured
-              ? `Using ${next.cloud_model}.`
-              : "Cloud LLM API key is not configured in .env.",
+            : mode === "groq"
+              ? next.groq_configured
+                ? "Using Groq fast-inference API."
+                : "Set GROQ_API_KEY in .env and restart the backend to activate Groq."
+              : next.cloud_configured
+                ? `Using ${next.cloud_model}.`
+                : "Cloud LLM API key is not configured in .env.",
       });
     } catch (err) {
       toast({
@@ -97,7 +103,13 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface px-4 py-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-surface-2 text-brand">
-            {activeMode === "ollama" ? <Cpu className="h-4 w-4" /> : <Cloud className="h-4 w-4" />}
+            {activeMode === "ollama" ? (
+              <Cpu className="h-4 w-4 text-success" />
+            ) : activeMode === "groq" ? (
+              <Zap className="h-4 w-4 text-medium" />
+            ) : (
+              <Cloud className="h-4 w-4 text-brand" />
+            )}
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-fg">
@@ -105,6 +117,10 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
               {activeMode === "ollama" ? (
                 <Badge tone={status?.ollama.running ? "success" : "medium"}>
                   {status?.ollama.running ? `Ollama · ${status.ollama_model}` : "Ollama Offline"}
+                </Badge>
+              ) : activeMode === "groq" ? (
+                <Badge tone={status?.groq_configured ? "brand" : "neutral"}>
+                  {status?.groq_configured ? `Groq · ${status.groq_model}` : "Set GROQ_API_KEY"}
                 </Badge>
               ) : (
                 <Badge tone={status?.cloud_configured ? "brand" : "neutral"}>
@@ -115,7 +131,9 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
             <p className="text-[11.5px] text-fg-muted">
               {activeMode === "ollama"
                 ? "Local inference active — saves Gemini API tokens."
-                : "Cloud API active — switch to Ollama to save Gemini tokens."}
+                : activeMode === "groq"
+                  ? "Groq free-tier fast inference active."
+                  : "Cloud API active — switch to Groq or Ollama to save Gemini tokens."}
             </p>
           </div>
         </div>
@@ -127,7 +145,7 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
               disabled={switching}
               onClick={() => void switchMode("cloud")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded px-3 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
+                "inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
                 activeMode === "cloud"
                   ? "bg-surface text-fg shadow-xs"
                   : "text-fg-muted hover:text-fg",
@@ -139,16 +157,30 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
             <button
               type="button"
               disabled={switching}
+              onClick={() => void switchMode("groq")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
+                activeMode === "groq"
+                  ? "bg-surface text-medium shadow-xs"
+                  : "text-fg-muted hover:text-fg",
+              )}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              Groq
+            </button>
+            <button
+              type="button"
+              disabled={switching}
               onClick={() => void switchMode("ollama")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded px-3 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
+                "inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
                 activeMode === "ollama"
                   ? "bg-surface text-success shadow-xs"
                   : "text-fg-muted hover:text-fg",
               )}
             >
               <Cpu className="h-3.5 w-3.5" />
-              Ollama (Local)
+              Ollama
             </button>
           </div>
           <Button
@@ -156,7 +188,7 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
             variant="ghost"
             onClick={() => void load()}
             aria-label="Refresh provider status"
-            title="Refresh Ollama status"
+            title="Refresh provider status"
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
@@ -172,21 +204,26 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
           <h2 className="text-[14.5px] font-semibold text-fg flex items-center gap-2">
             {activeMode === "ollama" ? (
               <Cpu className="h-4 w-4 text-success" />
+            ) : activeMode === "groq" ? (
+              <Zap className="h-4 w-4 text-medium" />
             ) : (
               <Cloud className="h-4 w-4 text-brand" />
             )}
             AI Model Provider
           </h2>
           <p className="mt-0.5 text-[12px] text-fg-secondary">
-            Toggle between your cloud LLM ({cloudLabel}) and local Ollama without editing <code className="font-mono">.env</code>.
+            Route reviews between {cloudLabel}, Groq, and local Ollama without overwriting <code className="font-mono">.env</code> keys.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge tone={status?.cloud_configured ? "brand" : "neutral"}>
             {cloudLabel}: {status?.cloud_configured ? "Ready" : "Not Set"}
           </Badge>
+          <Badge tone={status?.groq_configured ? "brand" : "neutral"}>
+            Groq: {status?.groq_configured ? "Ready" : "Key Not Set"}
+          </Badge>
           <Badge tone={status?.ollama.running ? "success" : "medium"}>
-            Ollama: {status?.ollama.running ? `Running (${status.ollama.models.length} model${status.ollama.models.length === 1 ? "" : "s"})` : "Offline"}
+            Ollama: {status?.ollama.running ? `Running (${status.ollama.models.length})` : "Offline"}
           </Badge>
           <Button size="sm" variant="ghost" onClick={() => void load()} aria-label="Refresh AI status">
             <RefreshCw className="h-3.5 w-3.5" />
@@ -195,7 +232,7 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
       </div>
 
       {/* Mode toggle cards */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <button
           type="button"
           disabled={switching}
@@ -210,12 +247,35 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-fg">
               <Cloud className="h-4 w-4 text-brand" />
-              {cloudLabel} (Cloud API)
+              {cloudLabel}
             </span>
             {activeMode === "cloud" && <Badge tone="brand">Active</Badge>}
           </div>
           <p className="mt-1.5 text-[12px] text-fg-secondary">
-            Uses <code className="font-mono text-fg">{status?.cloud_model ?? "LLM_MODEL"}</code> configured in <code className="font-mono">.env</code>.
+            Best for deep review &amp; patches (<code className="font-mono text-fg">{status?.cloud_model ?? "LLM_MODEL"}</code>).
+          </p>
+        </button>
+
+        <button
+          type="button"
+          disabled={switching}
+          onClick={() => void switchMode("groq")}
+          className={cn(
+            "rounded-lg border p-4 text-left transition-all cursor-pointer disabled:opacity-60",
+            activeMode === "groq"
+              ? "border-medium/60 bg-medium/10"
+              : "border-border bg-surface-2/40 hover:border-fg-muted/40",
+          )}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-fg">
+              <Zap className="h-4 w-4 text-medium" />
+              Groq
+            </span>
+            {activeMode === "groq" && <Badge tone="medium">Active</Badge>}
+          </div>
+          <p className="mt-1.5 text-[12px] text-fg-secondary">
+            Fast free-tier cloud LLM (<code className="font-mono text-fg">{status?.groq_model ?? "llama-3.3-70b-versatile"}</code>).
           </p>
         </button>
 
@@ -233,12 +293,12 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-fg">
               <Cpu className="h-4 w-4 text-success" />
-              Ollama (Local · Free)
+              Ollama (Local)
             </span>
             {activeMode === "ollama" && <Badge tone="success">Active</Badge>}
           </div>
           <p className="mt-1.5 text-[12px] text-fg-secondary">
-            Runs 100% locally on your GPU/CPU — saves all Gemini API tokens.
+            100% free &amp; private on your GPU — saves all cloud tokens.
           </p>
         </button>
       </div>
@@ -302,10 +362,9 @@ export function LLMProviderToggle({ compact = false, onChange }: LLMProviderTogg
         </div>
       </div>
 
-      {!status?.ollama.running && (
+      {!status?.groq_configured && activeMode === "groq" && (
         <p className="text-[11.5px] text-fg-muted">
-          Start Ollama on your PC (or run <code className="font-mono text-fg">ollama serve</code>) and pull a model such as{" "}
-          <code className="font-mono text-fg">ollama pull qwen2.5-coder:3b</code>.
+          Add <code className="font-mono text-fg">GROQ_API_KEY=...</code> to <code className="font-mono">.env</code> and restart the backend to activate Groq.
         </p>
       )}
     </div>

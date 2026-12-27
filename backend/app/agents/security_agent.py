@@ -27,6 +27,7 @@ from app.analyzers.security_analyzer import (
     run_bandit,
     run_gitleaks,
     run_npm_audit,
+    run_osv_scanner,
     run_pip_audit,
 )
 from app.schemas.analysis import SecuritySummary, ToolExecutionStatus
@@ -132,6 +133,9 @@ class SecurityReviewAgent:
             tool_statuses.append(g_status)
 
             if run_dependency_audits:
+                osv_findings, osv_status = run_osv_scanner(repo_root)
+                findings.extend(osv_findings)
+                tool_statuses.append(osv_status)
                 if any(m.kind == "requirements.txt" for m in context_map.manifests):
                     p_findings, p_status = run_pip_audit(repo_root)
                     findings.extend(p_findings)

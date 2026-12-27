@@ -17,7 +17,7 @@ import httpx
 
 from app.core.config import Settings, get_settings
 
-LLMMode = Literal["cloud", "ollama"]
+LLMMode = Literal["cloud", "groq", "ollama"]
 
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:3b"
@@ -47,7 +47,8 @@ def load_llm_preferences(path: Path | None = None) -> LLMPreferences:
         return LLMPreferences()
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-        mode: LLMMode = "ollama" if str(raw.get("mode", "")).lower() == "ollama" else "cloud"
+        raw_mode = str(raw.get("mode", "")).lower()
+        mode: LLMMode = raw_mode if raw_mode in {"cloud", "groq", "ollama"} else "cloud"  # type: ignore[assignment]
         base_url = validate_ollama_base_url(str(raw.get("ollama_base_url") or DEFAULT_OLLAMA_BASE_URL))
         model = str(raw.get("ollama_model") or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
         return LLMPreferences(mode=mode, ollama_base_url=base_url, ollama_model=model)
@@ -58,7 +59,7 @@ def load_llm_preferences(path: Path | None = None) -> LLMPreferences:
 def save_llm_preferences(prefs: LLMPreferences, path: Path | None = None) -> LLMPreferences:
     validated_url = validate_ollama_base_url(prefs.ollama_base_url)
     cleaned_model = prefs.ollama_model.strip() or DEFAULT_OLLAMA_MODEL
-    cleaned_mode: LLMMode = "ollama" if prefs.mode == "ollama" else "cloud"
+    cleaned_mode: LLMMode = prefs.mode if prefs.mode in {"cloud", "groq", "ollama"} else "cloud"  # type: ignore[assignment]
     final = LLMPreferences(
         mode=cleaned_mode,
         ollama_base_url=validated_url,
@@ -77,6 +78,18 @@ def get_effective_llm_settings(
     """Return effective Settings applying the webpage's Cloud vs Ollama toggle."""
     base = base_settings or get_settings()
     prefs = load_llm_preferences(prefs_path)
+    if prefs.mode == "groq":
+        return base.model_copy(
+            update={
+                "llm_provider": "openai",
+                "llm_api_key": base.groq_api_key.strip(),
+                "llm_base_url": base.groq_base_url.strip().rstrip("/"),
+                "llm_model": base.groq_model.strip(),
+                "llm_fast_model": "",
+                "llm_reasoning_model": "",
+                "llm_coding_model": "",
+            }
+        )
     if prefs.mode == "ollama":
         return base.model_copy(
             update={

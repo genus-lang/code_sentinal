@@ -393,6 +393,68 @@ def test_llm_runtime_toggle_cloud_vs_ollama(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Plain HTTP"):
         validate_ollama_base_url("http://example.com:11434/v1")
 
+    # Groq mode routes through Groq OpenAI-compatible endpoint without overwriting Gemini key
+    groq_base = Settings(
+        llm_provider="gemini",
+        llm_api_key="test-gemini-key",
+        llm_model="gemini-3.5-flash-lite",
+        groq_api_key="test-groq-key",
+        groq_model="llama-3.3-70b-versatile",
+        groq_base_url="https://api.groq.com/openai/v1",
+    )
+    save_llm_preferences(LLMPreferences(mode="groq"), path=prefs_file)
+    eff_groq = get_effective_llm_settings(groq_base, prefs_path=prefs_file)
+    assert eff_groq.llm_provider == "openai"
+    assert eff_groq.llm_base_url == "https://api.groq.com/openai/v1"
+    assert eff_groq.llm_model == "llama-3.3-70b-versatile"
+    assert eff_groq.llm_api_key == "test-groq-key"
+    assert groq_base.llm_api_key == "test-gemini-key"
+
+
+def test_osv_scanner_normalizes_json_findings(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import subprocess
+    from app.analyzers import security_analyzer
+
+    fake_json = json.dumps(
+        {
+            "results": [
+                {
+                    "source": {"path": str(tmp_path / "requirements.txt")},
+                    "packages": [
+                        {
+                            "package": {"name": "requests", "version": "2.19.0"},
+                            "vulnerabilities": [
+                                {
+                                    "id": "GHSA-j8r2-6x86-q33q",
+                                    "summary": "Unintended leak of Proxy-Authorization header",
+                                    "database_specific": {"severity": "HIGH"},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    monkeypatch.setattr(security_analyzer.shutil, "which", lambda name: "osv-scanner" if name == "osv-scanner" else None)
+    monkeypatch.setattr(security_analyzer, "_get_version", lambda _cmd: "2.8.1")
+    monkeypatch.setattr(
+        security_analyzer.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args=args, returncode=1, stdout=fake_json, stderr=""),
+    )
+
+    findings, status = security_analyzer.run_osv_scanner(tmp_path)
+    assert status.available is True
+    assert status.ran is True
+    assert status.findings_count == 1
+    assert len(findings) == 1
+    assert findings[0].file == "requirements.txt"
+    assert findings[0].detection_sources == ["OSV_SCANNER"]
+    assert findings[0].severity == FindingSeverity.HIGH
+    assert "GHSA-j8r2-6x86-q33q" in findings[0].title
+
 
 def test_file_classifier_excludes_prompt_files_and_keeps_broken_code(tmp_path: Path) -> None:
     from app.services.file_classifier import evaluate_file_eligibility

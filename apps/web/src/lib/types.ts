@@ -170,7 +170,7 @@ export interface DetailedHealthResponse {
   };
 }
 
-export type LLMMode = "cloud" | "ollama";
+export type LLMMode = "cloud" | "groq" | "ollama";
 
 export interface LLMStatusResponse {
   active_mode: LLMMode;
@@ -179,6 +179,8 @@ export interface LLMStatusResponse {
   cloud_configured: boolean;
   cloud_provider: string | null;
   cloud_model: string | null;
+  groq_configured?: boolean;
+  groq_model?: string | null;
   ollama_base_url: string;
   ollama_model: string;
   ollama: {
