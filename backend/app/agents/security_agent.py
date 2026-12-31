@@ -88,18 +88,30 @@ class SecurityReviewAgent:
         tool_statuses: list[ToolExecutionStatus] = []
 
         for pf in context_map.files:
-            # Skip template env files and docs for secret-assignment rules, still scan source/config.
-            if pf.role not in {"source", "config"}:
+            lower_name = Path(pf.path).name.lower()
+            is_template = pf.path.lower().endswith((".html", ".htm", ".jinja", ".jinja2"))
+            # Skip template env files and docs for secret-assignment rules, still scan source/config/templates.
+            if not is_template and pf.role not in {"source", "config"}:
                 continue
-            if Path(pf.path).name.lower().startswith(".env.example"):
+            if lower_name.startswith(".env.example"):
                 continue
 
             full_path = (repo_root / pf.path).resolve()
             if not full_path.is_file() or not full_path.is_relative_to(repo_root.resolve()):
                 continue
             try:
-                source = full_path.read_text(encoding="utf-8", errors="ignore")
+                raw_bytes = full_path.read_bytes()
+                if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+                    source = raw_bytes.decode("utf-16", errors="ignore")
+                elif raw_bytes.startswith(b"\xef\xbb\xbf"):
+                    source = raw_bytes.decode("utf-8-sig", errors="ignore")
+                else:
+                    source = raw_bytes.decode("utf-8", errors="ignore")
             except OSError:
+                continue
+
+            if is_template:
+                findings.extend(_analyze_template_security(source, pf.path))
                 continue
 
             findings.extend(self._scan_secrets(source, pf.path))
@@ -190,6 +202,9 @@ class SecurityReviewAgent:
                 var_name = assign.group("name")
                 if looks_like_placeholder(val):
                     continue
+                # Skip config keys specifying field/header/param names (e.g., `passwordField: 'password'`).
+                if re.search(r"(?:field|param|header|column|selector|label|attr|prop|route|path)$", var_name, re.IGNORECASE):
+                    continue
                 # Skip common non-secret env-var lookups or field-name strings like `password = "password"`.
                 low_line = line.lower()
                 if (
@@ -242,6 +257,7 @@ class SecurityReviewAgent:
         lines = source.splitlines()
 
         xss_re = re.compile(r"\b(?:dangerouslySetInnerHTML|innerHTML\s*=|outerHTML\s*=|document\.write\s*\()")
+        static_string_maps = _collect_static_js_object_literals(source)
         sql_interp_re = re.compile(r"\.(?:query|execute)\s*\(\s*(?:`[^`]*\$\{|['\"][^'\"]*['\"]\s*\+)")
         cmd_re = re.compile(r"\bchild_process\.exec\s*\(\s*(?:`[^`]*\$\{|[^,)]*\+)")
         crypto_re = re.compile(r"createHash\s*\(\s*['\"](?:md5|sha1)['\"]\s*\)")
@@ -253,7 +269,7 @@ class SecurityReviewAgent:
             if stripped.startswith(("//", "/*", "*")):
                 continue
 
-            if xss_re.search(line):
+            if xss_re.search(line) and not _is_safe_static_dom_write(line, idx - 1, lines, static_string_maps):
                 findings.append(
                     FindingSchema(
                         file=file_path,
@@ -349,7 +365,7 @@ class SecurityReviewAgent:
                         recommendation="Use `jwt.verify()` with an explicit algorithm allowlist.",
                     )
                 )
-            if re.search(r"\bconsole\.log\s*\(", line) and _SENSITIVE_LOG_VAR_RE.search(line):
+            if re.search(r"\bconsole\.log\s*\(", line) and _console_log_has_dynamic_sensitive_arg(line):
                 findings.append(
                     FindingSchema(
                         file=file_path,
@@ -366,6 +382,88 @@ class SecurityReviewAgent:
                     )
                 )
 
+            # Hardcoded secret fallback: `process.env.JWT_SECRET || 'change-me-access'` (even placeholder-looking literals are dangerous fallbacks!)
+            secret_fb = re.search(
+                r"""\bprocess\.env\.([A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_?KEY|PRIVATE_KEY)[A-Z0-9_]*)\s*(?:\|\||\?\?)\s*(['"])([^'"]{3,})\2""",
+                line,
+            )
+            if secret_fb and secret_fb.group(3).strip():
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=idx,
+                        line_end=idx,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.HIGH,
+                        confidence=0.92,
+                        title=f"Hardcoded fallback secret for '{secret_fb.group(1)}' (CWE-798)",
+                        description=f"If `{secret_fb.group(1)}` is unset at runtime, the app silently falls back to a hardcoded literal secret.",
+                        impact="Allows token forgery or unauthorized access whenever the environment variable is missing.",
+                        evidence=f"process.env.{secret_fb.group(1)} || {redact_secret(secret_fb.group(3))}",
+                        recommendation=f"Fail fast on startup if `{secret_fb.group(1)}` is missing instead of using a default literal.",
+                    )
+                )
+
+            # Insecure PRNG (`Math.random()`) used for security tokens, OTPs, secrets, or session IDs.
+            if "Math.random(" in line and re.search(
+                r"(?:otp|token|secret|password|passwd|nonce|salt|csrf|session|verification|\bpin\b|reset_?code|auth_?code)",
+                line,
+                re.IGNORECASE,
+            ):
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=idx,
+                        line_end=idx,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.HIGH,
+                        confidence=0.90,
+                        title="Insecure PRNG (Math.random) used for security value (CWE-330)",
+                        description="`Math.random()` is not cryptographically secure and can be predicted by attackers.",
+                        impact="OTPs, reset codes, or tokens can be guessed to hijack user accounts.",
+                        evidence=stripped[:200],
+                        recommendation="Use `crypto.randomInt()` or `crypto.randomBytes()` instead of `Math.random()`.",
+                    )
+                )
+
+            # Access token leaked in redirect URL query string (`res.redirect('...?token=${accessToken}')`).
+            if re.search(r"\.redirect\s*\(", line) and re.search(r"[?&](?:token|access_?token|jwt|secret)=", line, re.IGNORECASE):
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=idx,
+                        line_end=idx,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.MEDIUM,
+                        confidence=0.88,
+                        title="Access token passed in redirect URL query string (CWE-598)",
+                        description="Returning bearer/access tokens inside redirect URL query parameters exposes them to browser history, Referer headers, and proxy logs.",
+                        impact="Token theft via logs, browser history, or third-party scripts.",
+                        evidence=stripped[:200],
+                        recommendation="Set an HttpOnly Secure cookie or use a short-lived single-use authorization code exchange.",
+                    )
+                )
+
+            # TLS certificate validation disabled in JS/TS (`rejectUnauthorized: false`)
+            if re.search(r"\brejectUnauthorized\s*:\s*false\b", line):
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=idx,
+                        line_end=idx,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.HIGH,
+                        confidence=0.95,
+                        title="TLS certificate verification disabled (`rejectUnauthorized: false`) (CWE-295)",
+                        description="Disabling TLS certificate verification exposes connections to man-in-the-middle (MITM) attacks.",
+                        impact="Credentials and payloads transmitted over TLS can be intercepted or tampered with.",
+                        evidence=stripped[:200],
+                        recommendation="Remove `rejectUnauthorized: false` and configure the trusted CA certificate instead.",
+                    )
+                )
+
+        # File-level NestJS / Express security checks
+        findings.extend(_analyze_js_node_architecture_security(source, file_path, lines))
         return findings
 
 
@@ -375,6 +473,8 @@ class _PythonSecurityVisitor(ast.NodeVisitor):
         self.lines = lines
         self.findings: list[FindingSchema] = []
         self._unsafe_sql_vars: dict[str, int] = {}
+        self._tainted_filename_vars: set[str] = set()
+        self._unsafe_upload_paths: dict[str, int] = {}
 
     def _snippet(self, line_no: int) -> str:
         return self.lines[line_no - 1].strip()[:200] if 1 <= line_no <= len(self.lines) else ""
@@ -414,15 +514,52 @@ class _PythonSecurityVisitor(ast.NodeVisitor):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     self._unsafe_sql_vars[target.id] = node.lineno
+
+        val_src = ast.unparse(node.value) if node.value is not None else ""
+        val_low = val_src.lower()
+        is_sanitized = any(
+            g in val_low for g in ("secure_filename", "os.path.basename", "basename(", "uuid.uuid4", "uuid4(")
+        )
+        if not is_sanitized and (".filename" in val_low or "request.files" in val_low):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self._tainted_filename_vars.add(target.id)
+        elif is_sanitized:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self._tainted_filename_vars.discard(target.id)
+                    self._unsafe_upload_paths.pop(target.id, None)
+
+        if not is_sanitized and ("os.path.join" in val_low or isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.Div)):
+            uses_tainted = ".filename" in val_low or any(
+                isinstance(sub, ast.Name) and sub.id in self._tainted_filename_vars for sub in ast.walk(node.value)
+            )
+            if uses_tainted:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        self._unsafe_upload_paths[target.id] = node.lineno
         self.generic_visit(node)
+
+    def _visit_func_scoped(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._check_route_authorization(node)
+        prev_sql = self._unsafe_sql_vars
+        prev_tainted = self._tainted_filename_vars
+        prev_paths = self._unsafe_upload_paths
+        self._unsafe_sql_vars = {}
+        self._tainted_filename_vars = set()
+        self._unsafe_upload_paths = {}
+        try:
+            self.generic_visit(node)
+        finally:
+            self._unsafe_sql_vars = prev_sql
+            self._tainted_filename_vars = prev_tainted
+            self._unsafe_upload_paths = prev_paths
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._check_route_authorization(node)
-        self.generic_visit(node)
+        self._visit_func_scoped(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._check_route_authorization(node)
-        self.generic_visit(node)
+        self._visit_func_scoped(node)
 
     def _check_route_authorization(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for dec in node.decorator_list:
@@ -621,7 +758,501 @@ class _PythonSecurityVisitor(ast.NodeVisitor):
                 "Redact sensitive values before logging or omit them entirely.",
             )
 
+        # 10. Unrestricted file upload / unsafe filename path (CWE-22 / CWE-434)
+        if attr == "save" and node.args:
+            arg0 = node.args[0]
+            arg_src = ast.unparse(arg0).lower()
+            is_unsafe_arg = (
+                (isinstance(arg0, ast.Name) and arg0.id in self._unsafe_upload_paths)
+                or (
+                    "os.path.join" in arg_src
+                    and not any(g in arg_src for g in _PATH_SAFE_GUARDS)
+                    and (
+                        ".filename" in arg_src
+                        or any(
+                            isinstance(sub, ast.Name) and sub.id in self._tainted_filename_vars
+                            for sub in ast.walk(arg0)
+                        )
+                    )
+                )
+            )
+            if is_unsafe_arg:
+                self._add(
+                    node,
+                    FindingSeverity.HIGH,
+                    0.92,
+                    "Unrestricted file upload / unsafe filename path (CWE-22, CWE-434)",
+                    "An uploaded file is saved using an unsanitized client-supplied filename with no visible path containment or extension allowlist.",
+                    "Attackers may overwrite arbitrary files via path traversal (`../`) or upload dangerous `.html`/`.svg`/executable files enabling stored XSS.",
+                    "Sanitize filenames with `werkzeug.utils.secure_filename()`, validate extensions/MIME types against an allowlist, and save under a generated UUID filename.",
+                )
+
+        # 11. Flask debug=True (CWE-94 / CWE-489) — catches cross-module `from main import app; app.run(debug=True)`.
+        if attr == "run" and any(
+            kw.arg == "debug" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in node.keywords
+        ):
+            self._add(
+                node,
+                FindingSeverity.HIGH,
+                0.90,
+                "Flask debug mode enabled (`debug=True`) (CWE-94)",
+                "Running a Flask server with `debug=True` exposes the interactive Werkzeug debugger, which can allow arbitrary code execution if reachable.",
+                "Remote code execution if exposed beyond a trusted local developer session.",
+                "Disable `debug=True` in production (e.g., drive it from an environment variable defaulting to `False`).",
+            )
+
+        # 12. API credential passed in URL query string (CWE-598).
+        if call_name.startswith(("requests.", "httpx.")):
+            url_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "url"), None)
+            if url_node is not None and _url_contains_query_secret(url_node):
+                self._add(
+                    node,
+                    FindingSeverity.MEDIUM,
+                    0.86,
+                    "API credential passed in URL query string (CWE-598)",
+                    "A secret/API key appears to be interpolated directly into a request URL query parameter.",
+                    "URLs are routinely recorded in proxy logs, server access logs, browser histories, and exception messages.",
+                    "Send API credentials in an HTTP header (e.g., `x-goog-api-key` or `Authorization`) instead of the URL query string.",
+                )
+
         self.generic_visit(node)
+
+
+_QUERY_SECRET_RE = re.compile(r"[?&](?:key|api[_-]?key|apikey|token|access_token|secret)=", re.IGNORECASE)
+_JINJA_SAFE_RE = re.compile(r"\{\{[^}]*\|\s*safe\b[^}]*\}\}", re.IGNORECASE)
+_STATIC_OBJ_RE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\{([^}]{1,4000})\}", re.DOTALL)
+_STATIC_KV_RE = re.compile(
+    r"""^\s*(?:['"]?[A-Za-z0-9_$-]+['"]?)\s*:\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|(?!\$\{)[^`\\])*`)\s*$"""
+)
+
+
+def _split_top_level_commas(body: str) -> list[str]:
+    """Split a JS object literal body on commas outside quotes/backticks."""
+    entries: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in body:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if quote is not None:
+            cur.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"', "`"}:
+            quote = ch
+            cur.append(ch)
+        elif ch == ",":
+            entry = "".join(cur).strip()
+            if entry:
+                entries.append(entry)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        entries.append(tail)
+    return entries
+
+
+def _collect_static_js_object_literals(source: str) -> set[str]:
+    """Find JS object-literal constants whose values are strictly static strings without `${...}`."""
+    static_objs: set[str] = set()
+    for match in _STATIC_OBJ_RE.finditer(source):
+        name, body = match.group(1), match.group(2)
+        entries = _split_top_level_commas(body)
+        if entries and all(_STATIC_KV_RE.match(entry) for entry in entries):
+            static_objs.add(name)
+    return static_objs
+
+
+def _is_safe_static_dom_write(line: str, line_idx: int, lines: list[str], static_objs: set[str]) -> bool:
+    """Return True if an `innerHTML=` / `outerHTML=` assignment only writes a static literal or static map entry."""
+    if "dangerouslySetInnerHTML" in line or "document.write" in line:
+        return False
+    m = re.search(r"\b(?:innerHTML|outerHTML)\s*=\s*(.*)$", line)
+    if not m:
+        return False
+    rhs = m.group(1).strip()
+
+    # Empty string reset: `el.innerHTML = "";`
+    if re.fullmatch(r"""(?:""|''|``)\s*;?""", rhs):
+        return True
+
+    # Single-line quoted string literal: `el.innerHTML = "<b>OK</b>";`
+    if re.fullmatch(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*;?""", rhs):
+        return True
+
+    # Backtick template literal (single or multi-line) with NO `${...}` interpolation.
+    if rhs.startswith("`"):
+        collected = rhs[1:]
+        cur_idx = line_idx
+        while cur_idx < len(lines):
+            # Look for closing unescaped backtick.
+            close_pos = None
+            i = 0
+            while i < len(collected):
+                if collected[i] == "\\":
+                    i += 2
+                    continue
+                if collected[i] == "`":
+                    close_pos = i
+                    break
+                i += 1
+            if close_pos is not None:
+                inner = collected[:close_pos]
+                trailing = collected[close_pos + 1 :].strip()
+                return "${" not in inner and trailing in {"", ";"}
+            cur_idx += 1
+            if cur_idx - line_idx > 40 or cur_idx >= len(lines):
+                return False
+            collected += "\n" + lines[cur_idx]
+        return False
+
+    # Lookup into a verified all-static object literal (e.g., `captions[viewMode]`).
+    lookup = re.fullmatch(r"""([A-Za-z_$][\w$]*)\s*\[[^\]]+\]\s*;?""", rhs)
+    return bool(lookup and lookup.group(1) in static_objs)
+
+
+def _url_contains_query_secret(url_node: ast.AST) -> bool:
+    if isinstance(url_node, ast.JoinedStr):
+        literal_text = "".join(
+            part.value for part in url_node.values if isinstance(part, ast.Constant) and isinstance(part.value, str)
+        )
+        return bool(_QUERY_SECRET_RE.search(literal_text))
+    if isinstance(url_node, ast.BinOp) and isinstance(url_node.op, ast.Add):
+        src = ast.unparse(url_node)
+        return bool(_QUERY_SECRET_RE.search(src))
+    return False
+
+
+def _analyze_template_security(source: str, file_path: str) -> list[FindingSchema]:
+    """Detect unsafe Jinja2 `| safe` rendering on dynamic expressions (CWE-79)."""
+    findings: list[FindingSchema] = []
+    for idx, line in enumerate(source.splitlines(), start=1):
+        match = _JINJA_SAFE_RE.search(line)
+        if not match:
+            continue
+        expr = match.group(0)
+        # Skip pure static string literals passed to `| safe`.
+        if re.match(r"^\{\{\s*['\"][^'\"]*['\"]\s*\|\s*safe", expr):
+            continue
+        findings.append(
+            FindingSchema(
+                file=file_path,
+                line_start=idx,
+                line_end=idx,
+                category=FindingCategory.SECURITY,
+                severity=FindingSeverity.MEDIUM,
+                confidence=0.78,
+                title="Unescaped Jinja2 template output using '| safe' (CWE-79)",
+                description="Applying `| safe` disables template auto-escaping and renders raw HTML directly.",
+                impact="Cross-site scripting (XSS) if any untrusted data reaches this expression.",
+                evidence=line.strip()[:200],
+                recommendation="Remove `| safe` or sanitize/escape interpolated values with `markupsafe.escape()` / Bleach before marking HTML safe.",
+            )
+        )
+    return findings
+
+
+_SAFE_PUBLIC_MUTATION_HINTS = (
+    "login",
+    "register",
+    "signup",
+    "apply",
+    "contact",
+    "invite",
+    "campus-visit",
+    "partner",
+    "create-order",
+    "verify-payment",
+    "message",
+    "webhook",
+    "subscribe",
+    "logout",
+    "reset",
+    "forgot",
+)
+
+
+def _console_log_has_dynamic_sensitive_arg(line: str) -> bool:
+    """Return True only if a `console.log(...)` call logs a dynamic variable/interpolation matching a sensitive name."""
+    m = re.search(r"\bconsole\.log\s*\((.*)\)", line)
+    if not m:
+        return False
+    args_src = m.group(1)
+    # Collect non-literal code spans (outside '...' / "..." / `...`) plus `${...}` interpolations inside backticks.
+    dynamic_parts: list[str] = []
+    i = 0
+    n = len(args_src)
+    while i < n:
+        ch = args_src[i]
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            while i < n:
+                if args_src[i] == "\\":
+                    i += 2
+                    continue
+                if args_src[i] == quote:
+                    i += 1
+                    break
+                i += 1
+        elif ch == "`":
+            i += 1
+            while i < n:
+                if args_src[i] == "\\":
+                    i += 2
+                    continue
+                if args_src[i] == "`":
+                    i += 1
+                    break
+                if args_src[i] == "$" and i + 1 < n and args_src[i + 1] == "{":
+                    i += 2
+                    depth = 1
+                    start = i
+                    while i < n and depth > 0:
+                        if args_src[i] == "{":
+                            depth += 1
+                        elif args_src[i] == "}":
+                            depth -= 1
+                        i += 1
+                    dynamic_parts.append(args_src[start : i - 1])
+                    continue
+                i += 1
+        else:
+            start = i
+            while i < n and args_src[i] not in {"'", '"', "`"}:
+                i += 1
+            dynamic_parts.append(args_src[start:i])
+    return any(_SENSITIVE_LOG_VAR_RE.search(part) for part in dynamic_parts)
+
+
+def _analyze_js_node_architecture_security(
+    source: str,
+    file_path: str,
+    lines: list[str],
+) -> list[FindingSchema]:
+    """High-precision security checks for NestJS/Express APIs, auth guards, CORS, and webhooks."""
+    findings: list[FindingSchema] = []
+
+    # 1. Permissive CORS (`origin: true` combined with `credentials: true`).
+    for cors_m in re.finditer(r"(?:enableCors|cors)\s*\(\s*\{([^}]{0,400})\}", source, re.DOTALL):
+        body = cors_m.group(1)
+        if re.search(r"\borigin\s*:\s*true\b", body) and re.search(r"\bcredentials\s*:\s*true\b", body):
+            line_no = source[: cors_m.start()].count("\n") + 1
+            findings.append(
+                FindingSchema(
+                    file=file_path,
+                    line_start=line_no,
+                    line_end=line_no,
+                    category=FindingCategory.SECURITY,
+                    severity=FindingSeverity.HIGH,
+                    confidence=0.91,
+                    title="Permissive CORS reflects any origin with credentials enabled (CWE-942)",
+                    description="Setting `origin: true` alongside `credentials: true` echoes arbitrary Origin headers while allowing cookies/Authorization headers.",
+                    impact="Malicious websites can make authenticated cross-origin requests and read responses.",
+                    evidence=lines[line_no - 1].strip()[:200] if 1 <= line_no <= len(lines) else "origin: true, credentials: true",
+                    recommendation="Replace `origin: true` with an explicit allowlist of trusted frontend origins.",
+                )
+            )
+
+    # 2. Auth-guard bypass via unverified JWT base64 decode or `return true` inside catch block.
+    is_guard = "CanActivate" in source or file_path.lower().endswith(".guard.ts")
+    if is_guard:
+        if re.search(r"Buffer\.from\([^)]+['\"]base64['\"]\)", source) and "request.user" in source:
+            for idx, line in enumerate(lines, start=1):
+                if "Buffer.from(" in line and "base64" in line:
+                    findings.append(
+                        FindingSchema(
+                            file=file_path,
+                            line_start=idx,
+                            line_end=idx,
+                            category=FindingCategory.SECURITY,
+                            severity=FindingSeverity.CRITICAL,
+                            confidence=0.93,
+                            title="Unverified JWT payload decoded into request.user (CWE-347)",
+                            description="Manually base64-decoding a JWT payload without verifying its cryptographic signature trusts attacker-controlled claims.",
+                            impact="Attackers can forge arbitrary user identities or admin emails.",
+                            evidence=line.strip()[:200],
+                            recommendation="Only attach `request.user` after cryptographic verification (e.g., `verifyIdToken` / `jwt.verify`).",
+                        )
+                    )
+                    break
+        for catch_m in re.finditer(r"\bcatch\s*(?:\([^)]*\))?\s*\{([\s\S]{0,1200}?)\n\s*\}", source):
+            catch_body = catch_m.group(1)
+            ret_m = re.search(r"\breturn\s+true\s*;", catch_body)
+            if ret_m:
+                line_no = source[: catch_m.start() + ret_m.start()].count("\n") + 1
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=line_no,
+                        line_end=line_no,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.CRITICAL,
+                        confidence=0.95,
+                        title="Auth guard fails open by returning true on verification error (CWE-287)",
+                        description="This authentication guard catches token verification errors and returns `true`, bypassing authentication.",
+                        impact="Complete authentication bypass if a forged or mismatched token triggers the fallback branch.",
+                        evidence=lines[line_no - 1].strip()[:200] if 1 <= line_no <= len(lines) else "return true;",
+                        recommendation="Fail closed: always throw `UnauthorizedException` (or return `false`) when token verification fails.",
+                    )
+                )
+                break
+
+    # 3. NestJS `@Public()` on mutating controller endpoints without `@UseGuards(...)`.
+    is_controller = "@Controller(" in source or file_path.lower().endswith(".controller.ts")
+    if is_controller:
+        class_pos = source.find("export class ")
+        class_header = source[:class_pos] if class_pos != -1 else ""
+        ctrl_match = re.search(r"@Controller\(\s*['\"]([^'\"]*)['\"]\s*\)", class_header)
+        ctrl_prefix = (ctrl_match.group(1) if ctrl_match else "").lower().strip("/")
+        class_is_public = "@Public()" in class_header
+        class_has_guard = "@UseGuards(" in class_header
+        method_re = re.compile(r"@(Post|Patch|Put|Delete)\(\s*(?:['\"]([^'\"]*)['\"])?\s*\)")
+        for m in method_re.finditer(source):
+            http_method = m.group(1).upper()
+            sub_path = (m.group(2) or "").lower()
+            full_route = f"{ctrl_prefix}/{sub_path.strip('/')}".strip("/")
+            line_no = source[: m.start()].count("\n") + 1
+            # Walk only contiguous decorator lines immediately above this route decorator.
+            dec_lines: list[str] = [lines[line_no - 1]] if 1 <= line_no <= len(lines) else []
+            cursor = line_no - 2
+            while cursor >= 0 and lines[cursor].strip().startswith(("@", "//")):
+                dec_lines.append(lines[cursor])
+                cursor -= 1
+            cursor = line_no
+            while cursor < len(lines) and lines[cursor].strip().startswith("@"):
+                dec_lines.append(lines[cursor])
+                cursor += 1
+            dec_window = "\n".join(dec_lines)
+            is_public = ("@Public()" in dec_window) or class_is_public
+            has_guard = ("@UseGuards(" in dec_window) or (class_has_guard and "@Public()" not in dec_window)
+            if "webhook" in sub_path:
+                sig_check = re.search(
+                    r"signature|hmac|constructevent|verifywebhook|x-webhook",
+                    source,
+                    re.IGNORECASE,
+                )
+                if not sig_check:
+                    findings.append(
+                        FindingSchema(
+                            file=file_path,
+                            line_start=line_no,
+                            line_end=line_no,
+                            category=FindingCategory.SECURITY,
+                            severity=FindingSeverity.CRITICAL,
+                            confidence=0.86,
+                            title=f"Webhook endpoint '{http_method} {sub_path}' lacks signature verification check (CWE-345)",
+                            description="This public webhook handler accepts requests without passing or checking a webhook signature header in the controller.",
+                            impact="Attackers can forge payment success or refund events to manipulate database state.",
+                            evidence=lines[line_no - 1].strip()[:200] if 1 <= line_no <= len(lines) else http_method,
+                            recommendation="Verify the raw request body against the provider's HMAC signature header (e.g., `x-webhook-signature`) before processing.",
+                        )
+                    )
+                continue
+            if not is_public or has_guard:
+                continue
+            # Intentionally public root POST submission forms (e.g., @Controller('contact') @Post(), @Controller('subscribers') @Post()).
+            if http_method == "POST" and any(h in full_route for h in _SAFE_PUBLIC_MUTATION_HINTS):
+                continue
+            if any(h in sub_path for h in _SAFE_PUBLIC_MUTATION_HINTS):
+                continue
+            findings.append(
+                FindingSchema(
+                    file=file_path,
+                    line_start=line_no,
+                    line_end=line_no,
+                    category=FindingCategory.SECURITY,
+                    severity=FindingSeverity.HIGH,
+                    confidence=0.88,
+                    title=f"Unauthenticated @Public() mutating endpoint '@{m.group(1)}({sub_path or ''})' (CWE-862)",
+                    description="This state-changing NestJS route opts out of global authentication via `@Public()` without applying a route guard.",
+                    impact="Unauthenticated callers can create, modify, or delete protected records.",
+                    evidence=lines[line_no - 1].strip()[:200] if 1 <= line_no <= len(lines) else m.group(0),
+                    recommendation="Remove `@Public()` or enforce an explicit auth + role guard on this endpoint.",
+                )
+            )
+
+    # 4. Non-constant-time HMAC signature comparison (`===` / `!==` instead of `crypto.timingSafeEqual`).
+    if "createHmac" in source and "timingSafeEqual" not in source:
+        for idx, line in enumerate(lines, start=1):
+            if re.search(r"\b(?:expectedSignature|signature|hmac|digest)\w*\s*(?:===|!==|==|!=)\s*\w*sig", line, re.IGNORECASE):
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=idx,
+                        line_end=idx,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.MEDIUM,
+                        confidence=0.88,
+                        title="Non-constant-time HMAC signature comparison (CWE-208)",
+                        description="Comparing cryptographic HMAC signatures with `===`/`!==` can leak timing side-channel information.",
+                        impact="Timing attacks may allow attackers to forge valid signatures incrementally.",
+                        evidence=line.strip()[:200],
+                        recommendation="Compare buffers of equal length using `crypto.timingSafeEqual()`.",
+                    )
+                )
+
+    # 5. Hashing `JSON.stringify(req.body)` instead of raw request body bytes in webhook verification.
+    if "createHmac" in source:
+        for idx, line in enumerate(lines, start=1):
+            if "JSON.stringify(req.body)" in line:
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=idx,
+                        line_end=idx,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.MEDIUM,
+                        confidence=0.86,
+                        title="Webhook HMAC computed over JSON.stringify(req.body) instead of raw body (CWE-345)",
+                        description="Re-serializing parsed JSON can change key order or whitespace, breaking valid webhook signatures or enabling bypass edge cases.",
+                        impact="Valid provider webhooks may be rejected or signature validation weakened.",
+                        evidence=line.strip()[:200],
+                        recommendation="Capture the raw request buffer (e.g., `express.raw({ type: 'application/json' })`) and verify HMAC over raw bytes.",
+                    )
+                )
+
+    # 6. Express mixed-auth router: sensitive routes missing `authenticate` in a file that already uses `authenticate`.
+    if file_path.lower().endswith((".routes.ts", ".routes.js")) and "authenticate" in source:
+        resource_name = Path(file_path).name.lower()
+        is_sensitive_resource = any(
+            k in resource_name for k in ("donation", "order", "payment", "user", "admin", "invoice", "wallet", "billing")
+        )
+        if is_sensitive_resource and not re.search(r"router\.use\([^)]*authenticate", source):
+            for idx, line in enumerate(lines, start=1):
+                rm = re.match(r"^\s*router\.(get|post|put|patch|delete)\(\s*['\"]([^'\"]+)['\"]", line)
+                if not rm:
+                    continue
+                method, rpath = rm.group(1).upper(), rm.group(2).lower()
+                if "authenticate" in line or "optionalAuth" in line or "public" in rpath or "campaign" in rpath or "webhook" in rpath:
+                    continue
+                if method in {"POST", "PUT", "PATCH", "DELETE"} or rpath in {"/", "/:id"}:
+                    findings.append(
+                        FindingSchema(
+                            file=file_path,
+                            line_start=idx,
+                            line_end=idx,
+                            category=FindingCategory.SECURITY,
+                            severity=FindingSeverity.HIGH,
+                            confidence=0.84,
+                            title=f"Unauthenticated sensitive Express route '{method} {rpath}' (CWE-862)",
+                            description="Other routes in this sensitive router require `authenticate`, but this endpoint omits authentication middleware.",
+                            impact="Unauthenticated callers may read private records or perform unauthorized mutations.",
+                            evidence=line.strip()[:200],
+                            recommendation="Add `authenticate` (and `requireRole(...)` if admin-only) middleware to this route.",
+                        )
+                    )
+
+    return findings
 
 
 def _dotted_name(node: ast.AST) -> str:

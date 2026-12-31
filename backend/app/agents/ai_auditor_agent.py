@@ -141,7 +141,10 @@ class AICodeQualityAuditor:
         py_manifests = [m for m in context_map.manifests if m.kind in {"requirements.txt", "pyproject.toml"}]
         js_manifests = [m for m in context_map.manifests if m.kind == "package.json"]
         declared_py_pkgs = {
-            _normalize_pkg(dep) for m in py_manifests for dep in (m.dependencies + m.dev_dependencies)
+            _normalize_pkg(dep)
+            for m in py_manifests
+            for dep in (m.dependencies + m.dev_dependencies)
+            if dep and "\x00" not in dep
         }
         declared_js_pkgs = {
             dep.lower()
@@ -251,6 +254,7 @@ class AICodeQualityAuditor:
                         bundle.file_path,
                         bundle.line_count,
                         source_text=target_source,
+                        was_truncated=bundle.was_truncated,
                     )
                     findings.extend(validated)
                     llm_findings_count += len(validated)
@@ -1012,6 +1016,83 @@ def _is_line_inside_try_catch(source_text: str, file_path: str, line_no: int) ->
     return _contains_try_with_catch(tree.root_node)
 
 
+_DIV_ZERO_CLAIM_RE = re.compile(r"\b(?:division|divide)\s+by\s+zero\b|\bzero\s*division\b", re.IGNORECASE)
+_NONE_TYPEERROR_CLAIM_RE = re.compile(
+    r"\b(?:typeerror|attributeerror)\b.*\bnone\b|\bwhen\b.*\bis\s+none\b|\bnone\b.*\b(?:typeerror|argument)\b",
+    re.IGNORECASE,
+)
+_PATH_TRAVERSAL_CLAIM_RE = re.compile(r"\bpath\s+traversal\b|\bcwe-22\b", re.IGNORECASE)
+
+
+def _is_grounded_llm_div_zero_false_positive(
+    title: str,
+    description: str,
+    evidence: str,
+    source_lines: list[str],
+    line_start: int,
+    line_end: int,
+) -> bool:
+    """Reject LLM division-by-zero claims when an explicit `> 0` / `!= 0` / truthiness guard protects the division."""
+    if not source_lines or not _DIV_ZERO_CLAIM_RE.search(f"{title} {description}"):
+        return False
+    lo = max(0, line_start - 4)
+    hi = min(len(source_lines), line_end + 4)
+    window = "\n".join(source_lines[lo:hi]) + "\n" + evidence
+    div_match = re.search(r"/\s*([A-Za-z_][A-Za-z0-9_]*)", window)
+    if div_match:
+        denom = re.escape(div_match.group(1))
+        guard_patterns = (
+            rf"\bif\s+{denom}\s*(?:>|!=|>=)\s*0(?:\.0+)?\b",
+            rf"\bif\s+0(?:\.0+)?\s*(?:<|!=|<=)\s*{denom}\b",
+            rf"\bif\s+{denom}\s*:",
+            rf"\bif\s+not\s+{denom}\s*:",
+            rf"\({denom}\s+or\s+[1-9]",
+            rf"\bmax\(\s*{denom}\s*,",
+        )
+        return any(re.search(pat, window) for pat in guard_patterns)
+    return False
+
+
+def _is_grounded_llm_none_ternary_false_positive(
+    title: str,
+    description: str,
+    evidence: str,
+    source_lines: list[str],
+    line_start: int,
+    line_end: int,
+) -> bool:
+    """Reject LLM TypeError-when-None claims when the line already guards via ternary `if X else None`."""
+    if not source_lines or not _NONE_TYPEERROR_CLAIM_RE.search(f"{title} {description}"):
+        return False
+    lo = max(0, line_start - 2)
+    hi = min(len(source_lines), line_end + 2)
+    window = "\n".join(source_lines[lo:hi]) + "\n" + evidence
+    return bool(
+        re.search(r"\bif\s+.+\s+(?:is\s+not\s+None\s+)?else\s+None\b", window)
+        or re.search(r"\bif\s+[^:\n]+\s+is\s+not\s+None\b", window)
+    )
+
+
+def _is_grounded_llm_send_from_directory_false_positive(
+    title: str,
+    description: str,
+    evidence: str,
+    source_lines: list[str],
+    line_start: int,
+    line_end: int,
+) -> bool:
+    """Reject LLM path-traversal claims solely targeting Flask's safe `send_from_directory(config_dir, name)`."""
+    if not source_lines or not _PATH_TRAVERSAL_CLAIM_RE.search(f"{title} {description}"):
+        return False
+    lo = max(0, line_start - 2)
+    hi = min(len(source_lines), line_end + 2)
+    window = "\n".join(source_lines[lo:hi])
+    return bool(
+        re.search(r"\bsend_from_directory\(\s*(?:app\.config\[|[A-Z_][A-Z0-9_]*)", window)
+        and "file.save(" not in window
+    )
+
+
 def _is_grounded_llm_error_handling_false_positive(
     title: str,
     description: str,
@@ -1087,11 +1168,22 @@ def _is_grounded_llm_security_false_positive(
     )
 
 
+_TRUNCATION_CLAIM_RE = re.compile(
+    r"\b(?:truncated\s+(?:string|file|code|literal)|incomplete\s+file|cut\s*off)\b",
+    re.IGNORECASE,
+)
+_HOST_BIND_CLAIM_RE = re.compile(
+    r"\bunrestricted\s+host|binds?\s+to\s+0\.0\.0\.0|all\s+(?:network\s+)?interfaces\b",
+    re.IGNORECASE,
+)
+
+
 def _validate_llm_findings(
     parsed_json: dict | list | None,
     expected_file: str,
     max_lines: int,
     source_text: str = "",
+    was_truncated: bool = False,
 ) -> list[FindingSchema]:
     """Strictly validate LLM-returned JSON findings, tag provenance, and reject hallucinated claims."""
     if not isinstance(parsed_json, dict):
@@ -1134,6 +1226,18 @@ def _validate_llm_findings(
         severity = FindingSeverity(sev_raw) if sev_raw in valid_severities else FindingSeverity.MEDIUM
         evidence = str(item.get("evidence") or "")[:400]
 
+        if was_truncated and _TRUNCATION_CLAIM_RE.search(f"{title} {description}"):
+            continue
+
+        if (
+            category == FindingCategory.SECURITY
+            and _HOST_BIND_CLAIM_RE.search(f"{title} {description}")
+            and line_start <= len(source_lines)
+            and ".run(" in source_lines[line_start - 1]
+            and "host=" not in source_lines[line_start - 1]
+        ):
+            continue
+
         if category == FindingCategory.SECURITY and _is_grounded_llm_security_false_positive(
             title=title,
             description=description,
@@ -1152,6 +1256,36 @@ def _validate_llm_findings(
             source_text=source_text,
             file_path=expected_file,
             line_start=line_start,
+        ):
+            continue
+
+        if _is_grounded_llm_div_zero_false_positive(
+            title=title,
+            description=description,
+            evidence=evidence,
+            source_lines=source_lines,
+            line_start=line_start,
+            line_end=line_end,
+        ):
+            continue
+
+        if _is_grounded_llm_none_ternary_false_positive(
+            title=title,
+            description=description,
+            evidence=evidence,
+            source_lines=source_lines,
+            line_start=line_start,
+            line_end=line_end,
+        ):
+            continue
+
+        if category == FindingCategory.SECURITY and _is_grounded_llm_send_from_directory_false_positive(
+            title=title,
+            description=description,
+            evidence=evidence,
+            source_lines=source_lines,
+            line_start=line_start,
+            line_end=line_end,
         ):
             continue
 

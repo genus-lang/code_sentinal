@@ -18,7 +18,6 @@ from app.agents.analysis_planner import build_analysis_plan
 from app.agents.evidence_validator import EvidenceValidator
 from app.agents.repository_agent import RepositoryUnderstandingAgent
 from app.core.config import Settings
-from app.main import app
 from app.schemas.analysis import AnalysisConfig
 from app.schemas.finding import (
     FindingCategory,
@@ -271,19 +270,47 @@ def test_analysis_cache_hit_and_invalidation(tmp_path: Path) -> None:
     assert not cached2
 
 
-def test_api_analysis_plan_and_evidence_persistence(tmp_path: Path) -> None:
-    repo = _create_mini_repo(tmp_path)
-    # Create a tiny ZIP and upload via API
+def test_api_analysis_plan_and_evidence_persistence(tmp_path: Path, monkeypatch) -> None:
     import io
     import zipfile
 
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core import config as config_mod
+    from app.core import llm_runtime
+    from app.database import session as session_mod
+    from app.main import create_app
+
+    db_dir = tmp_path / "env"
+    db_dir.mkdir()
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_dir / 'test.db'}")
+    monkeypatch.setenv("STORAGE_DIR", str(db_dir / "repos"))
+    monkeypatch.setattr(llm_runtime, "_PREFS_PATH", db_dir / "llm_preferences.json")
+    config_mod.get_settings.cache_clear()
+    test_engine = create_engine(
+        f"sqlite:///{db_dir / 'test.db'}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    monkeypatch.setattr(session_mod, "engine", test_engine)
+    monkeypatch.setattr(
+        session_mod,
+        "SessionLocal",
+        sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False),
+    )
+    session_mod.init_db()
+
+    repo = _create_mini_repo(tmp_path)
+    # Create a tiny ZIP and upload via API
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         for f in repo.iterdir():
-            zf.write(f, arcname=f.name)
+            if f.is_file():
+                zf.write(f, arcname=f.name)
     buf.seek(0)
 
-    client = TestClient(app)
+    client = TestClient(create_app())
     up = client.post(
         "/api/repositories/upload",
         files={"file": ("mini_arch.zip", buf.getvalue(), "application/zip")},

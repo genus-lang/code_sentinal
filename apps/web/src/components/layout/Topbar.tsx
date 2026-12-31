@@ -15,6 +15,7 @@ const ROUTE_LABELS: Record<string, string> = {
   "/history": "Analysis History",
   "/findings": "Findings",
   "/review": "Code Review",
+  "/reliability": "Reliability",
   "/github": "GitHub Integration",
   "/benchmarks": "Benchmarks",
   "/settings": "Settings",
@@ -41,7 +42,7 @@ export function Topbar({ onOpenMobile }: { onOpenMobile: () => void }) {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [pathname]);
 
   const currentLabel = ROUTE_LABELS[pathname] ?? "Workspace";
 

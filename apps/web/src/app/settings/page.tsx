@@ -2,24 +2,63 @@
 
 import * as React from "react";
 import { motion } from "framer-motion";
-import { Container, Github, Moon, Server, Sun } from "lucide-react";
-import { api, API_BASE } from "@/lib/api";
+import { Container, Github, Moon, RefreshCw, Server, Sun } from "lucide-react";
+import { api, API_BASE, ApiError } from "@/lib/api";
 import type { GitHubConnectionResponse, SandboxStatus } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { GitHubConnectCard } from "@/components/github/GitHubConnectCard";
 import { LLMProviderToggle } from "@/components/llm/LLMProviderToggle";
 import { useApp } from "@/components/layout/AppProvider";
+import { cn } from "@/lib/utils";
 
 export default function SettingsPage() {
-  const { theme, toggleTheme } = useApp();
+  const { theme, toggleTheme, toast } = useApp();
   const [sandbox, setSandbox] = React.useState<SandboxStatus | null>(null);
   const [ghConnection, setGhConnection] = React.useState<GitHubConnectionResponse | null>(null);
+  const [refreshingSandbox, setRefreshingSandbox] = React.useState(false);
+
+  const refreshSandbox = React.useCallback(
+    async (manual = false) => {
+      const startedAt = Date.now();
+      if (manual) setRefreshingSandbox(true);
+      try {
+        const res = await api.getSandboxStatus();
+        if (manual) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 550) {
+            await new Promise((resolve) => setTimeout(resolve, 550 - elapsed));
+          }
+        }
+        setSandbox(res);
+        if (manual) {
+          toast({
+            tone: res.docker_daemon_running && res.sandbox_image_available ? "success" : "info",
+            title: "Sandbox status refreshed",
+            description: `Daemon: ${res.docker_daemon_running ? "Running" : "Offline"} · Image: ${res.sandbox_image_available ? "Ready" : "Not Built"}`,
+          });
+        }
+      } catch (err) {
+        if (manual) {
+          toast({
+            tone: "error",
+            title: "Could not refresh sandbox status",
+            description: err instanceof ApiError ? err.message : "Backend API is unreachable.",
+          });
+        } else {
+          setSandbox(null);
+        }
+      } finally {
+        if (manual) setRefreshingSandbox(false);
+      }
+    },
+    [toast],
+  );
 
   React.useEffect(() => {
-    api.getSandboxStatus().then(setSandbox).catch(() => setSandbox(null));
+    void refreshSandbox(false);
     api.getGitHubConnection().then(setGhConnection).catch(() => setGhConnection(null));
-  }, []);
+  }, [refreshSandbox]);
 
   return (
     <motion.div
@@ -71,16 +110,34 @@ export default function SettingsPage() {
             <Container className="h-4 w-4 text-brand" />
             Hardened Docker Sandbox
           </div>
-          {sandbox && (
-            <div className="flex items-center gap-2">
-              <Badge tone={sandbox.docker_daemon_running ? "success" : "medium"}>
-                Daemon: {sandbox.docker_daemon_running ? "Running" : "Offline"}
-              </Badge>
-              <Badge tone={sandbox.sandbox_image_available ? "success" : "neutral"}>
-                Image: {sandbox.sandbox_image_available ? "Ready" : "Not Built"}
-              </Badge>
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            {sandbox && (
+              <>
+                <Badge tone={sandbox.docker_daemon_running ? "success" : "medium"}>
+                  Daemon: {sandbox.docker_daemon_running ? "Running" : "Offline"}
+                </Badge>
+                <Badge tone={sandbox.sandbox_image_available ? "success" : "neutral"}>
+                  Image: {sandbox.sandbox_image_available ? "Ready" : "Not Built"}
+                </Badge>
+              </>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={refreshingSandbox}
+              onClick={() => void refreshSandbox(true)}
+              aria-label="Refresh sandbox status"
+              title="Refresh Docker sandbox status"
+              className="group active:scale-95 transition-transform"
+            >
+              <RefreshCw
+                className={cn(
+                  "h-3.5 w-3.5 transition-transform duration-300",
+                  refreshingSandbox ? "animate-spin text-brand" : "group-hover:rotate-45",
+                )}
+              />
+            </Button>
+          </div>
         </div>
         {sandbox ? (
           <>

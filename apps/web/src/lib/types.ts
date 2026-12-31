@@ -179,8 +179,12 @@ export interface LLMStatusResponse {
   cloud_configured: boolean;
   cloud_provider: string | null;
   cloud_model: string | null;
+  cloud_source?: "saved" | "env" | "none";
+  cloud_key_hint?: string | null;
   groq_configured?: boolean;
   groq_model?: string | null;
+  groq_source?: "saved" | "env" | "none";
+  groq_key_hint?: string | null;
   ollama_base_url: string;
   ollama_model: string;
   ollama: {

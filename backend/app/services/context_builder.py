@@ -27,6 +27,7 @@ class FileReviewBundle:
     line_count: int
     prompt: str
     priority_score: float
+    was_truncated: bool = False
 
 
 class ContextBuilder:
@@ -113,11 +114,23 @@ class ContextBuilder:
             summary = ", ".join(cls_sigs + fn_sigs) or "(no extracted top-level symbols)"
             neighbor_lines.append(f"- {imp_path}: {summary}")
 
-        # Gather manifest dependencies relevant to hallucinated-API checks.
+        # Gather manifest dependencies prioritizing the owning workspace package.json/manifest first.
+        def _manifest_priority(m) -> tuple[int, int, str]:
+            m_dir = Path(m.file_path).parent.as_posix()
+            t_dir = Path(target.path).parent.as_posix()
+            if m_dir == ".":
+                return (1, 0, m.file_path)
+            if t_dir == m_dir or t_dir.startswith(m_dir + "/"):
+                return (0, -len(m_dir), m.file_path)
+            return (2, 0, m.file_path)
+
+        ordered_manifests = sorted(context_map.manifests, key=_manifest_priority)
         declared_deps: list[str] = []
-        for m in context_map.manifests:
+        for m in ordered_manifests:
             declared_deps.extend(m.dependencies)
-        unique_deps = sorted(set(declared_deps))[:80]
+            declared_deps.extend(getattr(m, "peer_dependencies", []))
+            declared_deps.extend(getattr(m, "optional_dependencies", []))
+        unique_deps = list(dict.fromkeys(declared_deps))[:200]
 
         file_findings = [f for f in existing_findings if f.file == target.path][:20]
         findings_lines = [
@@ -139,9 +152,11 @@ class ContextBuilder:
         available_for_code = max(self.max_context_chars - len(header) - 900, 1000)
         truncated_source = source
         truncated_note = ""
+        was_truncated = False
         if len(source) > available_for_code:
             truncated_source = source[:available_for_code]
             truncated_note = "\n[Note: file truncated to fit context budget.]"
+            was_truncated = True
 
         code_block = neutralize_untrusted_code(truncated_source, target.path, with_line_numbers=True)
 
@@ -179,4 +194,5 @@ class ContextBuilder:
             line_count=max(target.line_count, 1),
             prompt=prompt,
             priority_score=priority,
+            was_truncated=was_truncated,
         )

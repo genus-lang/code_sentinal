@@ -101,7 +101,11 @@ class DependencyGraph(BaseModel):
     circular_dependencies: list[list[str]] = Field(default_factory=list)
 
 
+CONTEXT_MAP_VERSION = 3
+
+
 class RepositoryContextMap(BaseModel):
+    context_version: int = 1
     repository_name: str
     root_path: str
     total_files: int

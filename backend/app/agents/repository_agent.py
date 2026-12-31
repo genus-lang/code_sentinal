@@ -25,6 +25,7 @@ from app.core.security import (
     should_ignore_dir,
 )
 from app.schemas.repository import (
+    CONTEXT_MAP_VERSION,
     FileRole,
     ManifestSummary,
     ParsedFileInfo,
@@ -193,7 +194,7 @@ def _parse_manifest(path: Path, rel_posix: str, kind: str) -> ManifestSummary:
             pass
     elif kind == "requirements.txt":
         deps: list[str] = []
-        for line in text.splitlines():
+        for line in text.replace("\ufeff", "").replace("\x00", "").splitlines():
             clean = line.split("#", 1)[0].strip()
             if not clean or clean.startswith("-"):
                 continue
@@ -374,6 +375,7 @@ class RepositoryUnderstandingAgent:
         primary_language = lang_counts.most_common(1)[0][0] if lang_counts else None
 
         return RepositoryContextMap(
+            context_version=CONTEXT_MAP_VERSION,
             repository_name=repository_name,
             root_path=str(root),
             total_files=len(parsed_files),

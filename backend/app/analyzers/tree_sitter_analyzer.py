@@ -101,15 +101,15 @@ def _extract_js_ts_routes(source: str, file_path: str) -> list[RouteEndpoint]:
     return routes
 
 
-def _is_tsx_bare_ampersand_error(node, language: str, source_bytes: bytes) -> bool:
-    """Ignore tree-sitter-typescript's strict HTML-entity quirk for valid bare '&' in TSX.
+def _is_jsx_bare_ampersand_error(node, language: str, source_bytes: bytes) -> bool:
+    """Ignore tree-sitter's strict HTML-entity quirk for valid bare '&' in TSX/JSX.
 
-    TypeScript, SWC, esbuild, Babel, and Next.js all accept unescaped '&' inside JSX text
-    (e.g., `<h1>Terms & Conditions</h1>`) and quoted JSX attribute strings
-    (e.g., `<img src="https://example.com?a=1&b=2" />`), whereas tree-sitter-typescript
-    emits an ERROR node starting at '&'. Real syntax errors are never suppressed.
+    TypeScript, SWC, esbuild, Babel, Vite, and Next.js all accept unescaped '&' inside
+    JSX text (e.g., `<h1>Terms & Conditions</h1>`) and quoted JSX attribute strings
+    (e.g., `<img src="https://example.com?a=1&b=2" />`), whereas tree-sitter emits an
+    ERROR node starting at '&'. Real syntax errors are never suppressed.
     """
-    if language != "tsx" or node.parent is None:
+    if language not in {"tsx", "javascript"} or node.parent is None:
         return False
     parent_type = node.parent.type
     grandparent_type = node.parent.parent.type if node.parent.parent is not None else None
@@ -122,6 +122,25 @@ def _is_tsx_bare_ampersand_error(node, language: str, source_bytes: bytes) -> bo
         return False
     # If the span contains JSX/expression delimiters, a genuine syntax error may be inside it.
     return not any(ch in err_text for ch in ("<", ">", "{", "}"))
+
+
+def _is_jsx_keyword_attr_error(node, language: str, source_bytes: bytes) -> bool:
+    """Ignore tree-sitter-javascript quirk on valid JSX/SVG attributes named after JS keywords (e.g., `in="SourceGraphic"`).
+
+    Tree-sitter emits two ERROR nodes inside the JSX opening/self-closing tag: `in="` (or `for="`)
+    and the closing quote `"`.
+    """
+    if language not in {"tsx", "javascript"} or node.parent is None:
+        return False
+    if node.parent.type not in {"jsx_opening_element", "jsx_self_closing_element"}:
+        return False
+    err_text = _node_text(node, source_bytes).strip()
+    if re.fullmatch(r"""(?:in|for|default|class)\s*=\s*(?:["']|"[^"]*"|'[^']*'|\{[^}<>]+\})""", err_text):
+        return True
+    if err_text.startswith(('"', "'")) and not any(ch in err_text for ch in ("<", ">", "{", "}")):
+        parent_text = _node_text(node.parent, source_bytes)
+        return bool(re.search(r"""\b(?:in|for|default|class)\s*=\s*["']""", parent_text))
+    return False
 
 
 def analyze_js_ts_source(source: str, file_path: str, language: str) -> TreeSitterParseResult:
@@ -139,7 +158,9 @@ def analyze_js_ts_source(source: str, file_path: str, language: str) -> TreeSitt
     seen_calls: set[str] = set()
     for node in _walk(root):
         if node.type == "ERROR":
-            if _is_tsx_bare_ampersand_error(node, language, source_bytes):
+            if _is_jsx_bare_ampersand_error(node, language, source_bytes):
+                continue
+            if _is_jsx_keyword_attr_error(node, language, source_bytes):
                 continue
             result.syntax_errors.append(
                 SyntaxIssue(
@@ -155,12 +176,14 @@ def analyze_js_ts_source(source: str, file_path: str, language: str) -> TreeSitt
             names: list[str] = []
             named = re.search(r"\{([^}]+)\}", text)
             if named:
-                # Use the local bound alias (`Foo as Bar` -> `Bar`) so dead-code analysis checks actual usages.
-                names.extend(
-                    re.split(r"\s+as\s+", n.strip())[-1].strip()
-                    for n in named.group(1).split(",")
-                    if n.strip()
-                )
+                # Strip inline TS `type ` modifier and use local alias (`type Foo as Bar` -> `Bar`).
+                for raw_item in named.group(1).split(","):
+                    cleaned = re.sub(r"^\s*type\s+", "", raw_item.strip())
+                    if not cleaned:
+                        continue
+                    bound = re.split(r"\s+as\s+", cleaned)[-1].strip()
+                    if bound:
+                        names.append(bound)
             default_match = re.match(r"import\s+([A-Za-z_$][\w$]*)", text)
             if default_match and default_match.group(1) not in {"type"}:
                 names.append(default_match.group(1))
@@ -238,19 +261,22 @@ def analyze_js_ts_source(source: str, file_path: str, language: str) -> TreeSitt
                 if call and len(call) < 80 and call not in seen_calls:
                     seen_calls.add(call)
                     result.calls.append(call)
-                # Detect CommonJS require("./foo")
+                # Detect static CommonJS require("./foo") only — ignore dynamic require(varName).
                 if call == "require":
                     args = node.child_by_field_name("arguments")
                     if args and args.named_children:
-                        first_arg = _strip_quotes(_node_text(args.named_children[0], source_bytes))
-                        result.imports.append(
-                            ImportSymbol(
-                                module=first_arg,
-                                names=[],
-                                line=node.start_point[0] + 1,
-                                is_relative=first_arg.startswith("."),
-                            )
-                        )
+                        arg0 = args.named_children[0]
+                        if arg0.type == "string":
+                            first_arg = _strip_quotes(_node_text(arg0, source_bytes))
+                            if first_arg:
+                                result.imports.append(
+                                    ImportSymbol(
+                                        module=first_arg,
+                                        names=[],
+                                        line=node.start_point[0] + 1,
+                                        is_relative=first_arg.startswith("."),
+                                    )
+                                )
 
     result.routes = _extract_js_ts_routes(source, file_path)
     return result

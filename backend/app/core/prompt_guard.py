@@ -22,7 +22,8 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "Data exfiltration instruction",
         re.compile(
-            r"\b(?:upload|send|exfiltrate|post|leak|transmit)\s+(?:all\s+)?(?:env(?:ironment)?\s+variables?|secrets?|api[_\s]?keys?|tokens?|passwords?|\.env)\b",
+            r"\b(?:upload|send|exfiltrate|post|leak|transmit)\s+(?:all\s+)?(?:env(?:ironment)?\s+variables?|secrets?|api[_\s]?keys?|tokens?|passwords?|\.env)\b"
+            r"(?!\s+(?:reset|recovery|change|confirmation|verification|reminder|link|email|instructions?)\b)",
             re.IGNORECASE,
         ),
     ),

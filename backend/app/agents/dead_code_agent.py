@@ -56,6 +56,7 @@ _IGNORED_UNUSED_PY_DEPS: frozenset[str] = frozenset(
         "vulture",
         "semgrep",
         "python-multipart",
+        "werkzeug",
         "psycopg",
         "psycopg2",
         "psycopg2-binary",
@@ -100,9 +101,22 @@ _IGNORED_UNUSED_JS_DEPS: frozenset[str] = frozenset(
         "vitest",
         "next",
         "vite",
+        "expo",
+        "react-native",
+        "react-dom",
+        "sharp",
         "tsx",
         "ts-node",
         "nodemon",
+        "reflect-metadata",
+        "passport",
+        "pino-pretty",
+        "pino-http",
+        "prom-client",
+        "cron",
+        "@sentry/node",
+        "@nestjs-modules/mailer",
+        "@nest-lab/throttler-storage-redis",
     }
 )
 
@@ -162,7 +176,7 @@ class DeadCodeAgent:
 
         # 2. Build cross-file reference index across ALL Python files (source + tests!).
         refs_by_file, string_literals = build_python_reference_index(py_trees)
-        all_imported_py_modules = _collect_all_python_imports(context_map)
+        all_imported_py_modules = _collect_all_python_imports(context_map, repo_root=repo_root)
         all_imported_js_pkgs = _collect_all_js_imports(context_map)
         route_handlers = {(r.file, r.handler) for r in context_map.routes}
         entry_points = set(context_map.entry_points)
@@ -432,6 +446,9 @@ class DeadCodeAgent:
             summary.unused_imports += js_imports
             summary.unreachable_blocks += js_unreach
 
+        # 5b. Unreferenced static JS files in server-rendered template apps (e.g. Flask `templates/` + `static/js/*.js`).
+        findings.extend(_find_unreferenced_static_js(repo_root, context_map))
+
         # 6. Unused declared dependencies (only when source files exist for that ecosystem).
         if source_trees:
             dep_findings = _find_unused_python_dependencies(context_map, all_imported_py_modules)
@@ -489,16 +506,38 @@ def _collect_type_checking_lines(tree: ast.Module) -> set[int]:
 def _find_unused_local_vars(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[str, int]]:
     assigned: dict[str, int] = {}
     loaded: set[str] = set()
-    for node in ast.walk(fn_node):
-        if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Store) and not node.id.startswith("_"):
-                assigned.setdefault(node.id, node.lineno)
-            elif isinstance(node.ctx, ast.Load):
-                loaded.add(node.id)
-    return [(name, line) for name, line in sorted(assigned.items(), key=lambda x: x[1]) if name not in loaded]
+    global_or_nonlocal: set[str] = set()
+
+    def _collect_locals(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                # Only gather loads from nested scopes (closures may read outer locals).
+                for sub in ast.walk(child):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                        loaded.add(sub.id)
+                continue
+            if isinstance(child, (ast.Global, ast.Nonlocal)):
+                global_or_nonlocal.update(child.names)
+                continue
+            if isinstance(child, ast.Name):
+                if isinstance(child.ctx, ast.Store) and not child.id.startswith("_"):
+                    assigned.setdefault(child.id, child.lineno)
+                elif isinstance(child.ctx, ast.Load):
+                    loaded.add(child.id)
+            _collect_locals(child)
+
+    _collect_locals(fn_node)
+    return [
+        (name, line)
+        for name, line in sorted(assigned.items(), key=lambda x: x[1])
+        if name not in loaded and name not in global_or_nonlocal
+    ]
 
 
-def _collect_all_python_imports(context_map: RepositoryContextMap) -> set[str]:
+def _collect_all_python_imports(
+    context_map: RepositoryContextMap,
+    repo_root: Path | None = None,
+) -> set[str]:
     roots: set[str] = set()
     for pf in context_map.files:
         if pf.language != "python":
@@ -506,6 +545,35 @@ def _collect_all_python_imports(context_map: RepositoryContextMap) -> set[str]:
         for imp in pf.imports:
             if imp.module:
                 roots.add(imp.module.split(".")[0].lower())
+    if repo_root is not None:
+        roots.update(_collect_notebook_python_imports(repo_root, context_map))
+    return roots
+
+
+def _collect_notebook_python_imports(repo_root: Path, context_map: RepositoryContextMap) -> set[str]:
+    """Extract top-level imported modules from Jupyter notebook (.ipynb) code cells."""
+    import json
+
+    roots: set[str] = set()
+    resolved_root = repo_root.resolve()
+    for pf in context_map.files:
+        if not pf.path.lower().endswith(".ipynb"):
+            continue
+        nb_path = (repo_root / pf.path).resolve()
+        if not nb_path.is_file() or not nb_path.is_relative_to(resolved_root):
+            continue
+        try:
+            data = json.loads(nb_path.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for cell in data.get("cells") or []:
+            if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+                continue
+            src = "".join(cell.get("source") or []) if isinstance(cell.get("source"), list) else str(cell.get("source") or "")
+            for line in src.splitlines():
+                m = re.match(r"^\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)", line)
+                if m:
+                    roots.add(m.group(1).lower())
     return roots
 
 
@@ -535,6 +603,8 @@ def _find_unused_python_dependencies(
         if manifest.kind not in {"requirements.txt", "pyproject.toml"}:
             continue
         for dep in manifest.dependencies:
+            if "\x00" in dep:
+                continue
             norm = _norm_pkg(dep)
             if not norm or norm in seen or norm in _IGNORED_UNUSED_PY_DEPS or norm in stdlib:
                 continue
@@ -602,6 +672,59 @@ def _find_unused_js_dependencies(
     return findings
 
 
+def _find_unreferenced_static_js(
+    repo_root: Path,
+    context_map: RepositoryContextMap,
+) -> list[FindingSchema]:
+    """Flag unreferenced `static/js/*.js` files in server-rendered template apps (e.g., Flask/Django)."""
+    template_files = [
+        pf.path for pf in context_map.files if pf.path.lower().endswith((".html", ".htm", ".jinja", ".jinja2"))
+    ]
+    static_js_files = [
+        pf.path
+        for pf in context_map.files
+        if pf.path.lower().startswith("static/js/") and pf.path.lower().endswith(".js")
+    ]
+    if not template_files or not static_js_files:
+        return []
+
+    combined_parts: list[tuple[str, str]] = []
+    for pf in context_map.files:
+        if pf.path.lower().endswith((".html", ".htm", ".jinja", ".jinja2", ".py", ".js", ".ts", ".tsx")):
+            full = (repo_root / pf.path).resolve()
+            if full.is_file() and full.is_relative_to(repo_root.resolve()):
+                try:
+                    combined_parts.append((pf.path, full.read_text(encoding="utf-8", errors="ignore")))
+                except OSError:
+                    continue
+
+    findings: list[FindingSchema] = []
+    for js_path in static_js_files:
+        basename = Path(js_path).name
+        referenced = any(
+            path != js_path and basename in content for path, content in combined_parts
+        )
+        if not referenced:
+            findings.append(
+                FindingSchema(
+                    file=js_path,
+                    line_start=1,
+                    line_end=1,
+                    category=FindingCategory.DEAD_CODE,
+                    severity=FindingSeverity.LOW,
+                    confidence=0.80,
+                    title=f"Unreferenced static script '{basename}'",
+                    description=f"'{js_path}' is never referenced in any HTML template, Python file, or script in this repository.",
+                    impact="Dead client-side assets add clutter and can mislead developers updating the wrong file.",
+                    evidence=f"No references to '{basename}' found across {len(template_files)} template(s).",
+                    recommendation=f"Verify '{basename}' is not loaded dynamically at runtime, then remove it or consolidate it into the active script.",
+                    auto_fix_available=False,
+                    removal_safety=RemovalSafety.POTENTIALLY_UNUSED,
+                )
+            )
+    return findings
+
+
 def _analyze_js_dead_code(source: str, pf: ParsedFileInfo) -> tuple[list[FindingSchema], int, int]:
     findings: list[FindingSchema] = []
     unused_imports = 0
@@ -611,11 +734,16 @@ def _analyze_js_dead_code(source: str, pf: ParsedFileInfo) -> tuple[list[Finding
     # Check unused named/default imports by searching token occurrences outside import lines.
     import_lines = {imp.line for imp in pf.imports}
     body_text = "\n".join(ln for idx, ln in enumerate(lines, start=1) if idx not in import_lines)
+    is_jsx_file = pf.path.lower().endswith((".jsx", ".tsx"))
     for imp in pf.imports:
         for name in imp.names:
             if not name or name.startswith("_") or name == "*":
                 continue
             if not re.search(rf"\b{re.escape(name)}\b", body_text):
+                # Default `import React from 'react'` is required under classic JSX transforms
+                # and is optional style cleanup under `react-jsx`; never label it SAFE_TO_REMOVE.
+                if name == "React" and is_jsx_file:
+                    continue
                 findings.append(
                     FindingSchema(
                         file=pf.path,

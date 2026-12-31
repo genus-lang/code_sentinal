@@ -151,6 +151,12 @@ def dedup_key(f: FindingSchema) -> tuple[str, int, str]:
         canonical = "weak_crypto"
     elif "hardcoded secret" in title_l or "gitleaks:" in title_l or "cwe-798" in title_l:
         canonical = "hardcoded_secret"
+    elif "[s201]" in title_l or "bandit:b201" in title_l or "debug=true" in title_l or "debug mode enabled" in title_l:
+        canonical = "flask_debug_mode"
+    elif "[s311]" in title_l or "bandit:b311" in title_l or "pseudo-random generator" in title_l:
+        canonical = "weak_prng"
+    elif (undec_m := re.search(r"undeclared.*?(?:dependency|import)\s+['\"`]([^'\"`]+)['\"`]", title_l)):
+        canonical = f"undeclared_dep:{undec_m.group(1).strip().lower()}"
     else:
         canonical = f.title.strip().lower()[:60]
     return (f.file, f.line_start, canonical)

@@ -1,12 +1,13 @@
-"""Runtime LLM provider preference manager (Cloud LLM vs local Ollama).
+"""Runtime LLM provider preference & encrypted API key manager (Gemini / Groq / local Ollama).
 
-Stores only non-secret selection state (`storage/llm_preferences.json`) so users can
-toggle between their configured cloud provider (e.g., Gemini in `.env`) and local Ollama
-directly from the webpage without modifying `.env` or losing their cloud API key.
+Stores provider selection and Fernet-encrypted user API keys in `storage/llm_preferences.json`
+so users can paste their Google Gemini or Groq API keys directly from the webpage once, and
+keep them persistently across browser refreshes and backend restarts without editing `.env`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,11 +17,15 @@ from urllib.parse import urlparse
 import httpx
 
 from app.core.config import Settings, get_settings
+from app.core.token_crypto import decrypt_token, encrypt_token
 
 LLMMode = Literal["cloud", "groq", "ollama"]
+KeyProvider = Literal["gemini", "groq"]
 
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:3b"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 _PREFS_PATH = Path("./storage/llm_preferences.json")
 
 
@@ -29,6 +34,32 @@ class LLMPreferences:
     mode: LLMMode = "cloud"
     ollama_base_url: str = DEFAULT_OLLAMA_BASE_URL
     ollama_model: str = DEFAULT_OLLAMA_MODEL
+    gemini_api_key_enc: str = ""
+    gemini_model: str = ""
+    groq_api_key_enc: str = ""
+    groq_model: str = ""
+
+
+def mask_api_key(plain_key: str) -> str | None:
+    cleaned = plain_key.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= 10:
+        return "••••"
+    return f"{cleaned[:4]}...{cleaned[-4:]}"
+
+
+def validate_api_key(raw_key: str) -> str:
+    cleaned = raw_key.strip()
+    if not cleaned:
+        raise ValueError("API key cannot be empty.")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("API key must not contain spaces or newlines.")
+    if len(cleaned) < 10:
+        raise ValueError("API key looks too short — please paste the complete key.")
+    if len(cleaned) > 512:
+        raise ValueError("API key exceeds maximum allowed length.")
+    return cleaned
 
 
 def validate_ollama_base_url(url: str) -> str:
@@ -51,7 +82,15 @@ def load_llm_preferences(path: Path | None = None) -> LLMPreferences:
         mode: LLMMode = raw_mode if raw_mode in {"cloud", "groq", "ollama"} else "cloud"  # type: ignore[assignment]
         base_url = validate_ollama_base_url(str(raw.get("ollama_base_url") or DEFAULT_OLLAMA_BASE_URL))
         model = str(raw.get("ollama_model") or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
-        return LLMPreferences(mode=mode, ollama_base_url=base_url, ollama_model=model)
+        return LLMPreferences(
+            mode=mode,
+            ollama_base_url=base_url,
+            ollama_model=model,
+            gemini_api_key_enc=str(raw.get("gemini_api_key_enc") or ""),
+            gemini_model=str(raw.get("gemini_model") or "").strip(),
+            groq_api_key_enc=str(raw.get("groq_api_key_enc") or ""),
+            groq_model=str(raw.get("groq_model") or "").strip(),
+        )
     except (OSError, ValueError, TypeError):
         return LLMPreferences()
 
@@ -64,32 +103,88 @@ def save_llm_preferences(prefs: LLMPreferences, path: Path | None = None) -> LLM
         mode=cleaned_mode,
         ollama_base_url=validated_url,
         ollama_model=cleaned_model,
+        gemini_api_key_enc=prefs.gemini_api_key_enc or "",
+        gemini_model=(prefs.gemini_model or "").strip(),
+        groq_api_key_enc=prefs.groq_api_key_enc or "",
+        groq_model=(prefs.groq_model or "").strip(),
     )
     target = path or _PREFS_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(asdict(final), indent=2), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        target.chmod(0o600)
     return final
+
+
+def save_provider_api_key(
+    provider: KeyProvider,
+    api_key: str,
+    model: str | None = None,
+    path: Path | None = None,
+) -> LLMPreferences:
+    """Encrypt and persist a user-supplied Gemini or Groq API key."""
+    cleaned_key = validate_api_key(api_key)
+    encrypted = encrypt_token(cleaned_key)
+    current = load_llm_preferences(path)
+    if provider == "gemini":
+        current.gemini_api_key_enc = encrypted
+        if model is not None:
+            current.gemini_model = model.strip()
+    elif provider == "groq":
+        current.groq_api_key_enc = encrypted
+        if model is not None:
+            current.groq_model = model.strip()
+    else:
+        raise ValueError(f"Unsupported provider: {provider}")
+    return save_llm_preferences(current, path=path)
+
+
+def clear_provider_api_key(provider: KeyProvider, path: Path | None = None) -> LLMPreferences:
+    """Remove a saved webpage API key (falls back to `.env` if present)."""
+    current = load_llm_preferences(path)
+    if provider == "gemini":
+        current.gemini_api_key_enc = ""
+        current.gemini_model = ""
+    elif provider == "groq":
+        current.groq_api_key_enc = ""
+        current.groq_model = ""
+    else:
+        raise ValueError(f"Unsupported provider: {provider}")
+    return save_llm_preferences(current, path=path)
+
+
+def resolve_saved_api_key(provider: KeyProvider, prefs: LLMPreferences) -> str | None:
+    enc = prefs.gemini_api_key_enc if provider == "gemini" else prefs.groq_api_key_enc
+    if not enc:
+        return None
+    decrypted = decrypt_token(enc)
+    return decrypted.strip() if decrypted and decrypted.strip() else None
 
 
 def get_effective_llm_settings(
     base_settings: Settings | None = None,
     prefs_path: Path | None = None,
 ) -> Settings:
-    """Return effective Settings applying the webpage's Cloud vs Ollama toggle."""
+    """Return effective Settings applying saved webpage keys and the Cloud/Groq/Ollama toggle."""
     base = base_settings or get_settings()
     prefs = load_llm_preferences(prefs_path)
+
     if prefs.mode == "groq":
+        saved_groq = resolve_saved_api_key("groq", prefs)
+        groq_key = saved_groq or base.groq_api_key.strip()
+        groq_model = prefs.groq_model or base.groq_model.strip() or DEFAULT_GROQ_MODEL
         return base.model_copy(
             update={
                 "llm_provider": "openai",
-                "llm_api_key": base.groq_api_key.strip(),
+                "llm_api_key": groq_key,
                 "llm_base_url": base.groq_base_url.strip().rstrip("/"),
-                "llm_model": base.groq_model.strip(),
+                "llm_model": groq_model,
                 "llm_fast_model": "",
                 "llm_reasoning_model": "",
                 "llm_coding_model": "",
             }
         )
+
     if prefs.mode == "ollama":
         return base.model_copy(
             update={
@@ -102,6 +197,22 @@ def get_effective_llm_settings(
                 "llm_coding_model": "",
             }
         )
+
+    saved_gemini = resolve_saved_api_key("gemini", prefs)
+    if saved_gemini:
+        fallback_model = base.llm_model.strip() if base.llm_provider.lower() == "gemini" and base.llm_model.strip() else DEFAULT_GEMINI_MODEL
+        return base.model_copy(
+            update={
+                "llm_provider": "gemini",
+                "llm_api_key": saved_gemini,
+                "llm_base_url": "",
+                "llm_model": prefs.gemini_model or fallback_model,
+            }
+        )
+
+    if prefs.gemini_model and base.llm_provider.lower() == "gemini":
+        return base.model_copy(update={"llm_model": prefs.gemini_model})
+
     return base
 
 
@@ -116,16 +227,26 @@ def probe_ollama(base_url: str = DEFAULT_OLLAMA_BASE_URL, timeout: float = 1.5) 
         origin = _ollama_origin(validate_ollama_base_url(base_url))
     except ValueError as exc:
         return {"running": False, "models": [], "error": str(exc)}
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.get(f"{origin}/api/tags")
-            resp.raise_for_status()
-            data = resp.json()
-            models = [
-                str(m.get("name"))
-                for m in (data.get("models") or [])
-                if isinstance(m, dict) and m.get("name")
-            ]
-            return {"running": True, "models": models, "error": None}
-    except (httpx.HTTPError, ValueError) as exc:
-        return {"running": False, "models": [], "error": f"Ollama not reachable ({type(exc).__name__})."}
+    # On Windows, `localhost` tries IPv6 `::1` first and stalls ~1.5s before falling back to 127.0.0.1.
+    parsed = urlparse(origin)
+    candidates: list[tuple[str, float]] = [(origin, timeout)]
+    if parsed.hostname == "localhost":
+        port_part = f":{parsed.port}" if parsed.port else ""
+        ipv4_origin = f"{parsed.scheme}://127.0.0.1{port_part}"
+        candidates = [(ipv4_origin, timeout), (origin, 0.5)]
+    last_exc: Exception | None = None
+    for candidate, attempt_timeout in candidates:
+        try:
+            with httpx.Client(timeout=attempt_timeout) as client:
+                resp = client.get(f"{candidate}/api/tags")
+                resp.raise_for_status()
+                data = resp.json()
+                models = [
+                    str(m.get("name"))
+                    for m in (data.get("models") or [])
+                    if isinstance(m, dict) and m.get("name")
+                ]
+                return {"running": True, "models": models, "error": None}
+        except (httpx.HTTPError, ValueError) as exc:
+            last_exc = exc
+    return {"running": False, "models": [], "error": f"Ollama not reachable ({type(last_exc).__name__})."}

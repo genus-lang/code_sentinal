@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  RefreshCw,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
@@ -18,7 +19,10 @@ import type {
   SupportLevel,
 } from "@/lib/types";
 import { Badge, type BadgeTone } from "@/components/ui/Badge";
+import { Button } from "@/components/ui/Button";
 import { Skeleton } from "@/components/ui/Skeleton";
+import { useApp } from "@/components/layout/AppProvider";
+import { cn } from "@/lib/utils";
 
 const SUPPORT_TONE: Record<SupportLevel, BadgeTone> = {
   full: "success",
@@ -39,36 +43,69 @@ function fmtMs(v: number | null | undefined): string {
 }
 
 export default function ReliabilityPage() {
+  const { toast } = useApp();
   const [summary, setSummary] = React.useState<ReliabilitySummaryResponse | null>(null);
   const [health, setHealth] = React.useState<DetailedHealthResponse | null>(null);
   const [languages, setLanguages] = React.useState<LanguageCapability[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [refreshing, setRefreshing] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
-  React.useEffect(() => {
-    let active = true;
-    Promise.all([
-      api.getReliabilitySummary(),
-      api.getDetailedHealth(),
-      api.getLanguageCapabilities(),
-    ])
-      .then(([s, h, langs]) => {
-        if (!active) return;
+  const loadTelemetry = React.useCallback(
+    async (manual = false) => {
+      const startedAt = Date.now();
+      if (manual) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const [s, h, langs] = await Promise.all([
+          api.getReliabilitySummary(),
+          api.getDetailedHealth(),
+          api.getLanguageCapabilities(),
+        ]);
+        if (manual) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 550) {
+            await new Promise((resolve) => setTimeout(resolve, 550 - elapsed));
+          }
+        }
         setSummary(s);
         setHealth(h);
         setLanguages(langs);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : "Failed to load reliability telemetry.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+        if (manual) {
+          toast({
+            tone: "success",
+            title: "Telemetry refreshed",
+            description: "Updated execution metrics, system health, and tool matrix.",
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to load reliability telemetry.";
+        setError(msg);
+        if (manual) {
+          toast({
+            tone: "error",
+            title: "Could not refresh telemetry",
+            description: msg,
+          });
+        }
+      } finally {
+        if (manual) {
+          setRefreshing(false);
+        } else {
+          setLoading(false);
+        }
+      }
+    },
+    [toast],
+  );
+
+  React.useEffect(() => {
+    void loadTelemetry(false);
+  }, [loadTelemetry]);
 
   if (loading) {
     return (
@@ -92,13 +129,32 @@ export default function ReliabilityPage() {
       transition={{ duration: 0.2 }}
       className="space-y-6"
     >
-      <div>
-        <h1 className="text-[26px] font-semibold tracking-tight text-fg leading-tight">
-          Reliability &amp; System Health
-        </h1>
-        <p className="mt-1 text-[13.5px] text-fg-secondary">
-          Measured execution telemetry, agent outcomes, benchmark accuracy, and honest language capabilities.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-[26px] font-semibold tracking-tight text-fg leading-tight">
+            Reliability &amp; System Health
+          </h1>
+          <p className="mt-1 text-[13.5px] text-fg-secondary">
+            Measured execution telemetry, agent outcomes, benchmark accuracy, and honest language capabilities.
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={refreshing}
+          onClick={() => void loadTelemetry(true)}
+          aria-label="Refresh reliability telemetry"
+          title="Refresh reliability telemetry"
+          className="group active:scale-95 transition-transform"
+        >
+          <RefreshCw
+            className={cn(
+              "h-3.5 w-3.5 transition-transform duration-300",
+              refreshing ? "animate-spin text-brand" : "group-hover:rotate-45",
+            )}
+          />
+          Refresh
+        </Button>
       </div>
 
       {error && (

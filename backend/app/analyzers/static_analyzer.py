@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.analyzers.security_analyzer import is_non_crypto_random_usage
 from app.schemas.analysis import ToolExecutionStatus
 from app.schemas.finding import FindingCategory, FindingSchema, FindingSeverity
 
@@ -68,23 +69,29 @@ def _to_rel_posix(raw_filename: str, repo_root: Path) -> str:
         return raw_filename.replace("\\", "/")
 
 
-def _map_ruff_rule(code: str) -> tuple[FindingCategory, FindingSeverity, float]:
+def _map_ruff_rule(code: str, rel_path: str = "") -> tuple[FindingCategory, FindingSeverity, float]:
     """Map Ruff rule prefixes to standardized CodeSentinel category, severity, and confidence."""
     upper = code.upper()
     if upper in {"INVALID-SYNTAX"} or upper.startswith("E9"):
         return FindingCategory.SYNTAX, FindingSeverity.CRITICAL, 1.0
     if upper in {"F401", "F841", "F601"}:
         return FindingCategory.DEAD_CODE, FindingSeverity.LOW, 0.96
+    if upper == "F811" and rel_path.lower().endswith(".ipynb"):
+        return FindingCategory.DEAD_CODE, FindingSeverity.LOW, 0.85
     if upper.startswith("F82"):  # Undefined names (F821, F822, F823)
         return FindingCategory.BUG, FindingSeverity.HIGH, 0.97
     if upper == "E722":  # Bare except
         return FindingCategory.BUG, FindingSeverity.HIGH, 0.95
+    if upper == "B905":  # zip() without strict= is a minor compatibility/style warning
+        return FindingCategory.BUG, FindingSeverity.LOW, 0.82
     if upper.startswith("B"):  # flake8-bugbear
         high_bugbear = {"B006", "B007", "B008", "B012", "B014", "B018", "B023", "B026", "B030", "B033"}
         sev = FindingSeverity.HIGH if upper in high_bugbear else FindingSeverity.MEDIUM
         return FindingCategory.BUG, sev, 0.90
     if upper.startswith("SIM"):
         return FindingCategory.OPTIMIZATION, FindingSeverity.LOW, 0.82
+    if upper == "S311":  # Non-cryptographic PRNG — low severity unless actually used for security
+        return FindingCategory.SECURITY, FindingSeverity.LOW, 0.78
     if upper.startswith("S"):  # flake8-bandit security rules
         return FindingCategory.SECURITY, FindingSeverity.HIGH, 0.88
     if upper.startswith("PERF"):
@@ -179,11 +186,13 @@ def run_ruff(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatus]
         line_end = max(int(end_loc.get("row") or line_start), line_start)
         rel_path = _to_rel_posix(str(item.get("filename") or ""), repo_root)
         fix = item.get("fix")
-        category, severity, confidence = _map_ruff_rule(code)
+        category, severity, confidence = _map_ruff_rule(code, rel_path)
 
         # Skip S101/S311/noisy security rules inside test files.
         is_test_file = rel_path.startswith("tests/") or "/tests/" in rel_path or Path(rel_path).name.startswith("test_")
         if is_test_file and code.upper().startswith("S"):
+            continue
+        if code.upper() == "S311" and is_non_crypto_random_usage(repo_root, rel_path, line_start):
             continue
 
         findings.append(

@@ -46,7 +46,7 @@ from app.schemas.analysis import (
     ToolExecutionStatus,
 )
 from app.schemas.finding import FindingCategory, FindingSchema, FindingSeverity, RemovalSafety
-from app.schemas.repository import RepositoryContextMap
+from app.schemas.repository import CONTEXT_MAP_VERSION, RepositoryContextMap
 from app.services.analysis_cache import AnalysisCache, compute_dependency_fingerprint
 from app.services.knowledge_graph import SharedKnowledgeGraph
 from app.services.repository_profiler import profile_repository
@@ -77,15 +77,33 @@ class AnalysisOrchestrator:
         self.security_agent = security_agent or SecurityReviewAgent()
         self.evidence_validator = evidence_validator or EvidenceValidator()
 
+    @staticmethod
+    def _has_stale_context(context_map: RepositoryContextMap) -> bool:
+        if context_map.context_version < CONTEXT_MAP_VERSION:
+            return True
+        for manifest in context_map.manifests:
+            all_deps = (
+                manifest.dependencies
+                + manifest.dev_dependencies
+                + manifest.peer_dependencies
+                + manifest.optional_dependencies
+            )
+            if any("\x00" in dep or not dep.strip() for dep in all_deps):
+                return True
+        return False
+
     def _load_context(
         self,
         repository: Repository,
+        force_rebuild: bool = False,
     ) -> tuple[Path, RepositoryContextMap, bool]:
         repo_root = Path(repository.local_path).resolve()
         if not repo_root.exists():
             raise FileNotFoundError(f"Repository working copy not found at {repo_root}")
-        if repository.context_map:
-            return repo_root, RepositoryContextMap.model_validate(repository.context_map), False
+        if repository.context_map and not force_rebuild:
+            cached = RepositoryContextMap.model_validate(repository.context_map)
+            if not self._has_stale_context(cached):
+                return repo_root, cached, False
         context_map = self.repo_agent.analyze(repo_root, repository.repository_name)
         return repo_root, context_map, True
 
@@ -134,7 +152,10 @@ class AnalysisOrchestrator:
         db.refresh(job)
 
         try:
-            repo_root, context_map, context_created = self._load_context(repository)
+            repo_root, context_map, context_created = self._load_context(
+                repository,
+                force_rebuild=not cfg.use_cache,
+            )
             if context_created:
                 repository.context_map = context_map.model_dump()
                 repository.language = context_map.primary_language

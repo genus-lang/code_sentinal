@@ -18,26 +18,60 @@ export function GitHubRepoPicker({ onImported }: GitHubRepoPickerProps) {
   const { toast } = useApp();
   const [repos, setRepos] = React.useState<GitHubRemoteRepo[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [refreshing, setRefreshing] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
   const [visibility, setVisibility] = React.useState<"all" | "public" | "private">("all");
   const [importingId, setImportingId] = React.useState<number | null>(null);
 
-  const loadRepos = React.useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await api.listLinkedGitHubRepos();
-      setRepos(list);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not load GitHub repositories.");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadRepos = React.useCallback(
+    async (manual = false) => {
+      const startedAt = Date.now();
+      if (manual) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const list = await api.listLinkedGitHubRepos();
+        if (manual) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 550) {
+            await new Promise((resolve) => setTimeout(resolve, 550 - elapsed));
+          }
+        }
+        setRepos(list);
+        if (manual) {
+          toast({
+            tone: "success",
+            title: "Repositories refreshed",
+            description: `Loaded ${list.length} GitHub repositor${list.length === 1 ? "y" : "ies"}.`,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof ApiError ? err.message : "Could not load GitHub repositories.";
+        setError(msg);
+        if (manual) {
+          toast({
+            tone: "error",
+            title: "Could not refresh repositories",
+            description: msg,
+          });
+        }
+      } finally {
+        if (manual) {
+          setRefreshing(false);
+        } else {
+          setLoading(false);
+        }
+      }
+    },
+    [toast],
+  );
 
   React.useEffect(() => {
-    void loadRepos();
+    void loadRepos(false);
   }, [loadRepos]);
 
   const filtered = React.useMemo(() => {
@@ -111,8 +145,21 @@ export function GitHubRepoPicker({ onImported }: GitHubRepoPickerProps) {
               {v}
             </button>
           ))}
-          <Button variant="outline" size="sm" onClick={() => void loadRepos()} disabled={loading}>
-            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void loadRepos(true)}
+            disabled={loading || refreshing}
+            aria-label="Refresh GitHub repositories"
+            title="Refresh GitHub repositories"
+            className="group active:scale-95 transition-transform"
+          >
+            <RefreshCw
+              className={cn(
+                "h-3.5 w-3.5 transition-transform duration-300",
+                loading || refreshing ? "animate-spin text-brand" : "group-hover:rotate-45",
+              )}
+            />
           </Button>
         </div>
       </div>

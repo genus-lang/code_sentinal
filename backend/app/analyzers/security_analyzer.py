@@ -59,6 +59,88 @@ def _to_rel_posix(raw_path: str, repo_root: Path) -> str:
         return raw_path.replace("\\", "/")
 
 
+def is_non_crypto_random_usage(repo_root: Path, rel_path: str, line_no: int) -> bool:
+    """Return True when S311/B311 flags pseudo-random usage clearly meant for ML/UI/augmentation, not crypto."""
+    full_path = (repo_root / rel_path).resolve()
+    if not full_path.is_file() or not full_path.is_relative_to(repo_root.resolve()):
+        return False
+    try:
+        raw = full_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+    lower_all = raw.lower()
+    # For notebooks, scan raw text directly; for .py files, inspect a window around line_no.
+    if rel_path.lower().endswith(".ipynb"):
+        window = lower_all
+    else:
+        lines = raw.splitlines()
+        lo = max(0, line_no - 12)
+        hi = min(len(lines), line_no + 8)
+        window = "\n".join(lines[lo:hi]).lower()
+
+    crypto_terms = (
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "otp",
+        "nonce",
+        "salt",
+        "csrf",
+        "session_id",
+        "auth",
+        "pin",
+        "crypt",
+        "hmac",
+        "signature",
+        "private_key",
+        "recovery_code",
+    )
+    if any(re.search(rf"\b{term}\b", window) for term in crypto_terms):
+        return False
+
+    ml_import_terms = (
+        "tensorflow",
+        "torch",
+        "keras",
+        "sklearn",
+        "scikit-learn",
+        "numpy",
+        "matplotlib",
+        "imageenhance",
+        "cv2",
+        "albumentations",
+        "torchvision",
+        "imgaug",
+        "pillow",
+        "from pil",
+    )
+    ml_context_terms = (
+        "augment",
+        "brightness",
+        "contrast",
+        "jitter",
+        "flip",
+        "transpose",
+        "dropout",
+        "shuffle",
+        "sample(",
+        "batch",
+        "epoch",
+        "dataset",
+        "training",
+        "random.uniform(",
+        "random.gauss(",
+        "random.normalvariate(",
+    )
+    has_ml_import = any(term in lower_all for term in ml_import_terms)
+    has_ml_context = any(term in window for term in ml_context_terms)
+    return has_ml_import and has_ml_context
+
+
 def _map_bandit_severity(raw: str) -> FindingSeverity:
     return {
         "HIGH": FindingSeverity.HIGH,
@@ -133,6 +215,8 @@ def run_bandit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatu
             continue
         rel_path = _to_rel_posix(str(item.get("filename") or ""), repo_root)
         line_no = max(int(item.get("line_number") or 1), 1)
+        if test_id == "B311" and is_non_crypto_random_usage(repo_root, rel_path, line_no):
+            continue
         end_line = max(line_no, int(item.get("end_col_offset") and line_no or line_no))
         issue_text = str(item.get("issue_text") or "Bandit security warning")
         cwe = (item.get("issue_cwe") or {}).get("id")
@@ -171,6 +255,28 @@ def run_bandit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatu
         version=version,
         findings_count=len(findings),
     )
+
+
+_GITLEAKS_IGNORED_SEGMENTS: frozenset[str] = frozenset(
+    {".next", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", ".turbo", "coverage", ".cache"}
+)
+
+
+def _is_git_tracked(repo_root: Path, rel_path: str) -> bool | None:
+    """Return True if tracked in git, False if untracked/ignored, or None if not a git repo."""
+    if not (repo_root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", rel_path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def run_gitleaks(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatus]:
@@ -226,8 +332,29 @@ def run_gitleaks(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSta
     findings: list[FindingSchema] = []
     for item in items if isinstance(items, list) else []:
         rel = _to_rel_posix(str(item.get("File") or ""), repo_root)
+        path_parts = set(Path(rel).parts)
+        if path_parts & _GITLEAKS_IGNORED_SEGMENTS:
+            continue
+        # Local untracked/gitignored .env files are runtime config, not leaked repo secrets.
+        # If a .env file IS committed to git (or there is no .git metadata), keep flagging it!
+        name_low = Path(rel).name
+        if (
+            (name_low == ".env" or name_low.startswith(".env."))
+            and not name_low.endswith(".example")
+            and _is_git_tracked(repo_root, rel) is False
+        ):
+            continue
         line_no = max(int(item.get("StartLine") or 1), 1)
         rule = str(item.get("RuleID") or "secret")
+        # Ignore the well-known stock NestJS README Shields.io sample badge token URL.
+        if rule == "generic-api-key" and rel.lower().endswith("readme.md"):
+            try:
+                readme_lines = (repo_root / rel).read_text(encoding="utf-8", errors="ignore").splitlines()
+                line_txt = readme_lines[line_no - 1] if 1 <= line_no <= len(readme_lines) else ""
+                if "img.shields.io/circleci/" in line_txt and "nestjs/nest" in line_txt:
+                    continue
+            except OSError:
+                pass
         findings.append(
             FindingSchema(
                 file=rel,
@@ -484,8 +611,12 @@ def run_osv_scanner(repo_root: Path) -> tuple[list[FindingSchema], ToolExecution
 
 
 def looks_like_placeholder(value: str) -> bool:
-    lower = value.strip().lower()
+    stripped = value.strip()
+    lower = stripped.lower()
     if not lower or len(lower) < 4:
+        return True
+    # Masked UI strings such as '••••••••', '●●●●', '****', '····', 'xxxx'
+    if re.fullmatch(r"[*•●·▪xX\-_]+", stripped):
         return True
     placeholders = (
         "changeme",
@@ -505,4 +636,4 @@ def looks_like_placeholder(value: str) -> bool:
         "none",
         "null",
     )
-    return any(p in lower for p in placeholders) or bool(re.fullmatch(r"\*+", lower))
+    return any(p in lower for p in placeholders)

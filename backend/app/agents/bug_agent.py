@@ -38,6 +38,7 @@ class BugDetectionAgent:
         tool_statuses: list[ToolExecutionStatus] = []
 
         # 1. Surface syntax errors already captured during Phase 1 parsing.
+        env_defaults = _load_env_example_values(repo_root)
         for pf in context_map.files:
             findings.extend(
                 FindingSchema(
@@ -57,7 +58,8 @@ class BugDetectionAgent:
                 for err in pf.syntax_errors
             )
 
-            if pf.role not in {"source", "test"}:
+            is_template = pf.path.lower().endswith((".html", ".htm", ".jinja", ".jinja2"))
+            if not is_template and pf.role not in {"source", "test"}:
                 continue
 
             full_path = (repo_root / pf.path).resolve()
@@ -68,10 +70,12 @@ class BugDetectionAgent:
             except OSError:
                 continue
 
-            if pf.language == "python" and not pf.syntax_errors:
+            if is_template:
+                findings.extend(_analyze_html_template_bugs(repo_root, source, pf.path))
+            elif pf.language == "python" and not pf.syntax_errors:
                 findings.extend(self._analyze_python_ast(source, pf))
             elif pf.language in {"javascript", "typescript", "tsx"}:
-                findings.extend(self._analyze_js_ts(source, pf))
+                findings.extend(self._analyze_js_ts(source, pf, env_defaults=env_defaults))
 
         # 2. Run external deterministic static analyzers (Ruff / optional Semgrep).
         if run_linters:
@@ -111,13 +115,17 @@ class BugDetectionAgent:
         findings.extend(visitor.findings)
         return findings
 
-    def _analyze_js_ts(self, source: str, pf: ParsedFileInfo) -> list[FindingSchema]:
+    def _analyze_js_ts(
+        self,
+        source: str,
+        pf: ParsedFileInfo,
+        env_defaults: dict[str, str] | None = None,
+    ) -> list[FindingSchema]:
         findings: list[FindingSchema] = []
         lines = source.splitlines()
 
         empty_catch_re = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
         eval_re = re.compile(r"\b(?:eval\s*\(|new\s+Function\s*\()")
-        loose_eq_re = re.compile(r"(?<![=!])={2}(?!=)|!(?==)=(?!=)")
 
         for idx, line in enumerate(lines, start=1):
             stripped = line.strip()
@@ -158,84 +166,91 @@ class BugDetectionAgent:
                     )
                 )
 
-            # Strip string literals before checking loose equality to avoid false positives in strings/URLs.
-            line_no_strings = re.sub(r"(['\"`])(?:\\.|(?!\1).)*\1", '""', line)
-            # Skip null/undefined loose equality idiom (`x == null`, `x != null`).
-            if loose_eq_re.search(line_no_strings) and "null" not in line_no_strings and "undefined" not in line_no_strings:
-                findings.append(
-                    FindingSchema(
-                        file=pf.path,
-                        line_start=idx,
-                        line_end=idx,
-                        category=FindingCategory.BUG,
-                        severity=FindingSeverity.LOW,
-                        confidence=0.72,
-                        title="Loose equality operator (== / !=) used",
-                        description="JavaScript loose equality performs implicit type coercion, which can cause subtle bugs.",
-                        impact="Values of different types may compare equal unexpectedly (e.g., '0' == false).",
-                        evidence=stripped[:200],
-                        recommendation="Use strict equality (=== / !==) unless intentional nullish checking is required.",
-                    )
-                )
+            # Use Tree-sitter AST for loose equality & nested loops so strings, URLs, and regex literals never trigger FPs.
+        findings.extend(_analyze_js_ts_ast_bugs(source, pf, lines))
 
-        # Multi-line empty catch detection: `catch (...) {\n}`
-        multiline_catch = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\n\s*\}")
-        for match in multiline_catch.finditer(source):
-            line_no = source[: match.start()].count("\n") + 1
-            if not any(f.line_start == line_no and "catch" in f.title.lower() for f in findings):
+        # Contradictory catch block: comment says "continue" / "ignore" / "non-critical" yet body executes `throw`.
+        for catch_m in re.finditer(r"\bcatch\s*(?:\([^)]*\))?\s*\{([^}]{0,600})\}", source):
+            body = catch_m.group(1)
+            if re.search(r"//[^\n]*(?:continue|ignore|non-critical|fallback|optional)", body, re.IGNORECASE) and re.search(r"\bthrow\s+", body):
+                line_no = source[: catch_m.start()].count("\n") + 1
                 findings.append(
                     FindingSchema(
                         file=pf.path,
                         line_start=line_no,
-                        line_end=line_no + 1,
+                        line_end=line_no + body.count("\n"),
                         category=FindingCategory.BUG,
-                        severity=FindingSeverity.MEDIUM,
-                        confidence=0.92,
-                        title="Empty catch block swallows errors silently",
-                        description="Exceptions caught here are discarded with no logging, rethrow, or fallback handling.",
-                        impact="Failures become invisible, making debugging difficult.",
-                        evidence=match.group(0).replace("\n", " ")[:200],
-                        recommendation="Log the error with context (e.g., console.warn) and preserve safe fallback behavior — only rethrow if the operation is critical.",
+                        severity=FindingSeverity.HIGH,
+                        confidence=0.90,
+                        title="Catch block comment says continue/ignore but code throws",
+                        description="The comment inside this catch block indicates errors should be ignored/non-critical, yet the code throws an exception instead.",
+                        impact="Breaks optional/fallback execution paths and triggers unexpected 500 errors or unhandled rejections.",
+                        evidence=lines[line_no - 1].strip()[:200] if 1 <= line_no <= len(lines) else "catch { throw ... }",
+                        recommendation="Remove the `throw` and continue safely (logging if helpful), or update the logic and comment to match intended behavior.",
                     )
                 )
 
-        # Simple nested loop check in JS/TS.
-        for_depth = 0
-        outer_line = 0
-        brace_stack: list[bool] = []
+        # `parseFloat(x) < N` without `isNaN`/`Number.isFinite` lets `NaN` bypass validation (`NaN < 100 === false`).
         for idx, line in enumerate(lines, start=1):
             stripped = line.strip()
-            if stripped.startswith("//"):
+            if stripped.startswith(("//", "/*", "*")):
                 continue
-            is_for = bool(re.match(r"^(?:for|while)\s*\(", stripped))
-            opens = line.count("{")
-            closes = line.count("}")
-            if is_for:
-                if for_depth == 0:
-                    outer_line = idx
-                for_depth += 1
-                if for_depth == 2:
+            if re.search(r"\bparseFloat\([^)]+\)\s*(?:<|<=|>|>=)\s*\d+", line):
+                lo = max(0, idx - 3)
+                hi = min(len(lines), idx + 2)
+                window = "\n".join(lines[lo:hi])
+                if not re.search(r"\b(?:isNaN|Number\.isNaN|Number\.isFinite|isFinite)\b", window):
                     findings.append(
                         FindingSchema(
                             file=pf.path,
-                            line_start=outer_line,
+                            line_start=idx,
                             line_end=idx,
-                            category=FindingCategory.OPTIMIZATION,
+                            category=FindingCategory.BUG,
                             severity=FindingSeverity.MEDIUM,
-                            confidence=0.72,
-                            title="Nested loop detected (potential O(n*m) complexity)",
-                            description="A loop nested inside another loop can scale poorly on large inputs.",
-                            impact="Execution time grows quadratically as input sizes increase.",
+                            confidence=0.84,
+                            title="parseFloat() comparison does not guard against NaN",
+                            description="If the input is non-numeric, `parseFloat()` returns `NaN`, and every `<`/`<=`/`>`/`>=` comparison evaluates to `false`, bypassing validation.",
+                            impact="Invalid strings like `'abc'` can pass minimum/maximum checks and fail or store `NaN` downstream.",
                             evidence=stripped[:200],
-                            recommendation="Consider indexing the inner collection with a Map or Set for O(1) lookups.",
+                            recommendation="Parse once into a variable and validate `Number.isFinite(val)` before comparing bounds.",
                         )
                     )
-            for _ in range(opens):
-                brace_stack.append(is_for)
-                is_for = False
-            for _ in range(closes):
-                if brace_stack and brace_stack.pop():
-                    for_depth = max(for_depth - 1, 0)
+
+        # Check env-var literal case mismatch vs `.env.example` (e.g., `CASHFREE_ENV=production` vs `=== 'PRODUCTION'`).
+        if env_defaults:
+            env_cmp_re = re.compile(
+                r"""\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*process\.env\.([A-Z0-9_]+)\b"""
+            )
+            env_vars: dict[str, str] = {m.group(1): m.group(2) for m in env_cmp_re.finditer(source)}
+            for idx, line in enumerate(lines, start=1):
+                for cmp_m in re.finditer(
+                    r"""\b(process\.env\.([A-Z0-9_]+)|([A-Za-z_$][\w$]*))\s*===\s*['"]([A-Za-z0-9_-]+)['"]""",
+                    line,
+                ):
+                    env_name = cmp_m.group(2) or env_vars.get(cmp_m.group(3) or "")
+                    cmp_val = cmp_m.group(4)
+                    if not env_name or env_name not in env_defaults:
+                        continue
+                    doc_val = env_defaults[env_name]
+                    if doc_val != cmp_val and doc_val.lower() == cmp_val.lower():
+                        findings.append(
+                            FindingSchema(
+                                file=pf.path,
+                                line_start=idx,
+                                line_end=idx,
+                                category=FindingCategory.BUG,
+                                severity=FindingSeverity.HIGH,
+                                confidence=0.92,
+                                title=f"Case mismatch comparing {env_name} against '{cmp_val}'",
+                                description=(
+                                    f"`.env.example` sets `{env_name}={doc_val}`, but this code compares it case-sensitively "
+                                    f"against `'{cmp_val}'`. Production configuration may silently fall into the wrong branch."
+                                ),
+                                impact="Can route live traffic/payments to sandbox or disable production behavior silently.",
+                                evidence=line.strip()[:200],
+                                recommendation=f"Normalize with `.toUpperCase()` / `.toLowerCase()` before comparing `{env_name}`.",
+                            )
+                        )
 
         return findings
 
@@ -548,6 +563,44 @@ class _PythonBugVisitor(ast.NodeVisitor):
                         "Provide a non-None default value (e.g., `.get(key, '')`) or check for None before calling the method.",
                     )
 
+        # C. `os.makedirs(os.path.dirname(path), ...)` crashes on flat filenames (dirname == "").
+        call_src = ast.unparse(node.func)
+        if call_src in {"os.makedirs", "makedirs"} and node.args:
+            first_src = ast.unparse(node.args[0])
+            if ("os.path.dirname(" in first_src or "dirname(" in first_src) and " or " not in first_src:
+                self._add(
+                    node,
+                    FindingCategory.BUG,
+                    FindingSeverity.MEDIUM,
+                    0.91,
+                    "os.makedirs(os.path.dirname(...)) fails on flat filenames",
+                    "`os.path.dirname('model.h5')` returns an empty string `''`, causing `os.makedirs('', exist_ok=True)` to raise `FileNotFoundError`.",
+                    "Runtime crash when a caller passes a filename without a directory prefix.",
+                    "Guard with `parent = os.path.dirname(path)` and `if parent: os.makedirs(parent, exist_ok=True)` (or `os.makedirs(parent or '.', exist_ok=True)`).",
+                )
+
+        # D. Flask `data = request.get_json(silent=True) or {}; data.get('k', '').strip()` crashes if JSON is a list or field is null/non-string.
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"strip", "lower", "upper", "split", "replace"}:
+            val = node.func.value
+            if (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Attribute)
+                and val.func.attr == "get"
+                and isinstance(val.func.value, ast.Name)
+            ):
+                dict_var = val.func.value.id
+                if f"{dict_var} = request.get_json" in self._current_func_source and f"isinstance({dict_var}, dict)" not in self._current_func_source:
+                    self._add(
+                        node,
+                        FindingCategory.BUG,
+                        FindingSeverity.MEDIUM,
+                        0.84,
+                        f"Unchecked JSON payload type before '{dict_var}.get(...).{node.func.attr}()'",
+                        "`request.get_json()` can return a JSON list or a key mapped to `null`/number/object, causing `AttributeError` when calling `.get()` or string methods directly.",
+                        "Malformed JSON requests can trigger unhandled HTTP 500 errors.",
+                        f"Verify `isinstance({dict_var}, dict)` and check `isinstance(val, str)` before calling `.{node.func.attr}()`.",
+                    )
+
         self.generic_visit(node)
 
     def visit_For(self, node: ast.For) -> None:
@@ -579,6 +632,245 @@ class _PythonBugVisitor(ast.NodeVisitor):
         self._loop_depth += 1
         self.generic_visit(node)
         self._loop_depth -= 1
+
+
+_BROKEN_JINJA_REPLACE_RE = re.compile(
+    r"""replace\(\s*(['"])([^'"]+)\1\s*,\s*(['"])<([a-z][a-z0-9]*)(?:\s[^>]*)?>\3\s*\)\s*\|\s*replace\(\s*\1\2\1\s*,\s*(['"])</\4>\5\s*\)""",
+    re.IGNORECASE,
+)
+_LATEX_DELIM_RE = re.compile(r"\\\(|\\\[")
+_EXTENDS_RE = re.compile(r"""\{%\s*extends\s+(['"])([^'"]+)\1\s*%\}""")
+_RAW_MD_BOLD_RE = re.compile(r"\*\*[A-Za-z][A-Za-z0-9 _-]{1,40}\*\*")
+
+
+def _template_has_math_library(repo_root: Path, source: str, file_path: str) -> bool:
+    low = source.lower()
+    if "mathjax" in low or "katex" in low:
+        return True
+    ext_match = _EXTENDS_RE.search(source)
+    if ext_match:
+        parent_name = ext_match.group(2)
+        parent_path = (repo_root / Path(file_path).parent / parent_name).resolve()
+        if parent_path.is_file() and parent_path.is_relative_to(repo_root.resolve()):
+            try:
+                p_low = parent_path.read_text(encoding="utf-8", errors="ignore").lower()
+                return "mathjax" in p_low or "katex" in p_low
+            except OSError:
+                return False
+    return False
+
+
+def _analyze_html_template_bugs(repo_root: Path, source: str, file_path: str) -> list[FindingSchema]:
+    """Detect deterministic HTML/Jinja2 rendering bugs (unclosed replace tags, unrendered LaTeX, raw markdown)."""
+    findings: list[FindingSchema] = []
+    lines = source.splitlines()
+    has_math = _template_has_math_library(repo_root, source, file_path) if _LATEX_DELIM_RE.search(source) else True
+    latex_reported = False
+    in_script_or_style = False
+
+    for idx, line in enumerate(lines, start=1):
+        low = line.lower()
+        if "<script" in low or "<style" in low:
+            if "</script>" not in low and "</style>" not in low:
+                in_script_or_style = True
+            continue
+        if in_script_or_style:
+            if "</script>" in low or "</style>" in low:
+                in_script_or_style = False
+            continue
+
+        # 1. Broken chained Jinja2 `replace('**', '<strong>') | replace('**', '</strong>')`
+        rep_match = _BROKEN_JINJA_REPLACE_RE.search(line)
+        if rep_match:
+            token, tag = rep_match.group(2), rep_match.group(4)
+            findings.append(
+                FindingSchema(
+                    file=file_path,
+                    line_start=idx,
+                    line_end=idx,
+                    category=FindingCategory.BUG,
+                    severity=FindingSeverity.MEDIUM,
+                    confidence=0.96,
+                    title=f"Broken Jinja2 chained replace emits unclosed '<{tag}>' tags",
+                    description=(
+                        f"The first `replace('{token}', '<{tag}>')` replaces ALL occurrences of '{token}', "
+                        f"so the second `replace('{token}', '</{tag}>')` never matches and leaves unclosed `<{tag}>` tags in the DOM."
+                    ),
+                    impact="Corrupts page formatting and bolds/styles all subsequent elements until the browser auto-closes the tag.",
+                    evidence=line.strip()[:200],
+                    recommendation="Parse markdown with a dedicated safe helper (escaping untrusted text first) or use a regex/paired substitution.",
+                )
+            )
+
+        # 2. Raw LaTeX delimiters without MathJax / KaTeX loaded
+        if not has_math and not latex_reported and _LATEX_DELIM_RE.search(line):
+            latex_reported = True
+            findings.append(
+                FindingSchema(
+                    file=file_path,
+                    line_start=idx,
+                    line_end=idx,
+                    category=FindingCategory.BUG,
+                    severity=FindingSeverity.MEDIUM,
+                    confidence=0.90,
+                    title="LaTeX math delimiters rendered without MathJax/KaTeX",
+                    description="Template contains `\\(...\\)` or `\\[...\\]` math delimiters, but neither MathJax nor KaTeX is loaded in this template or its parent layout.",
+                    impact="Users see raw LaTeX markup instead of formatted equations.",
+                    evidence=line.strip()[:200],
+                    recommendation="Include MathJax or KaTeX in the base template, or replace with plain HTML/Unicode formatting.",
+                )
+            )
+
+        # 3. Literal markdown bold `**word**` inside HTML body prose (outside Jinja expressions)
+        no_jinja = re.sub(r"\{\{.*?\}\}|\{%.*?%\}", "", line)
+        no_tags = re.sub(r"<[^>]+>", "", no_jinja)
+        if _RAW_MD_BOLD_RE.search(no_tags):
+            findings.append(
+                FindingSchema(
+                    file=file_path,
+                    line_start=idx,
+                    line_end=idx,
+                    category=FindingCategory.BUG,
+                    severity=FindingSeverity.LOW,
+                    confidence=0.88,
+                    title="Literal markdown '**...**' rendered as raw text in HTML",
+                    description="Markdown bold syntax appears directly in HTML body prose and will render as literal asterisks.",
+                    impact="Degraded UI polish; users see `**word**` instead of bold text.",
+                    evidence=line.strip()[:200],
+                    recommendation="Replace `**text**` with `<strong>text</strong>` in the HTML template.",
+                )
+            )
+
+    return findings
+
+
+def _analyze_js_ts_ast_bugs(
+    source: str,
+    pf: ParsedFileInfo,
+    lines: list[str],
+) -> list[FindingSchema]:
+    """Tree-sitter AST checks for JS/TS loose equality, multiline empty catch, and real nested loops."""
+    from app.analyzers.tree_sitter_analyzer import _get_parser, _node_text
+
+    findings: list[FindingSchema] = []
+
+    # Always run multiline empty catch regex as a lightweight complement (works even if parser unavailable).
+    multiline_catch = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\n\s*\}")
+    for match in multiline_catch.finditer(source):
+        line_no = source[: match.start()].count("\n") + 1
+        findings.append(
+            FindingSchema(
+                file=pf.path,
+                line_start=line_no,
+                line_end=line_no + 1,
+                category=FindingCategory.BUG,
+                severity=FindingSeverity.MEDIUM,
+                confidence=0.92,
+                title="Empty catch block swallows errors silently",
+                description="Exceptions caught here are discarded with no logging, rethrow, or fallback handling.",
+                impact="Failures become invisible, making debugging difficult.",
+                evidence=match.group(0).replace("\n", " ")[:200],
+                recommendation="Log the error with context (e.g., console.warn) and preserve safe fallback behavior — only rethrow if the operation is critical.",
+            )
+        )
+
+    parser = _get_parser(pf.language)
+    if parser is None:
+        return findings
+
+    src_bytes = source.encode("utf-8", errors="ignore")
+    tree = parser.parse(src_bytes)
+    loop_types = {"for_statement", "for_in_statement", "while_statement", "do_statement"}
+
+    def _walk_ast(node, outer_loop_line: int | None, outer_loop_var: str) -> None:
+        # 1. True AST `binary_expression` loose equality (`==` / `!=`), never matching strings, URLs, or regex literals.
+        if node.type == "binary_expression":
+            op_node = node.child_by_field_name("operator")
+            left_node = node.child_by_field_name("left")
+            right_node = node.child_by_field_name("right")
+            if op_node is not None and left_node is not None and right_node is not None:
+                op_txt = _node_text(op_node, src_bytes).strip()
+                left_txt = _node_text(left_node, src_bytes).strip()
+                right_txt = _node_text(right_node, src_bytes).strip()
+                if op_txt in {"==", "!="} and left_txt not in {"null", "undefined"} and right_txt not in {"null", "undefined"}:
+                    ln = node.start_point[0] + 1
+                    findings.append(
+                        FindingSchema(
+                            file=pf.path,
+                            line_start=ln,
+                            line_end=node.end_point[0] + 1,
+                            category=FindingCategory.BUG,
+                            severity=FindingSeverity.LOW,
+                            confidence=0.85,
+                            title="Loose equality operator (== / !=) used",
+                            description="JavaScript loose equality performs implicit type coercion, which can cause subtle bugs.",
+                            impact="Values of different types may compare equal unexpectedly (e.g., '0' == false).",
+                            evidence=lines[ln - 1].strip()[:200] if 1 <= ln <= len(lines) else _node_text(node, src_bytes)[:200],
+                            recommendation="Use strict equality (=== / !==) unless intentional nullish checking is required.",
+                        )
+                    )
+
+        # 2. Nested loop detection via AST (skip O(N) tree traversal `for (m of section.members)` and tiny string-repeat loops).
+        if node.type in loop_types:
+            ln = node.start_point[0] + 1
+            node_text = _node_text(node, src_bytes)
+            header = node_text.splitlines()[0] if node_text else ""
+            if outer_loop_line is None:
+                var_m = re.search(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+(?:of|in)\b", header)
+                next_var = var_m.group(1) if var_m else ""
+                for child in node.children:
+                    _walk_ast(child, ln, next_var)
+                return
+            is_child_traversal = bool(
+                outer_loop_var and re.search(rf"\bof\s+{re.escape(outer_loop_var)}\.[A-Za-z_$]", header)
+            )
+            is_simple_string_repeat = bool(
+                re.fullmatch(r"\s*for\s*\([^)]*\)\s*[A-Za-z_$][\w$]*\s*\+=\s*['\"][^'\"]{1,6}['\"]\s*;?\s*", node_text)
+            )
+            if not is_child_traversal and not is_simple_string_repeat:
+                findings.append(
+                    FindingSchema(
+                        file=pf.path,
+                        line_start=outer_loop_line,
+                        line_end=ln,
+                        category=FindingCategory.OPTIMIZATION,
+                        severity=FindingSeverity.MEDIUM,
+                        confidence=0.78,
+                        title="Nested loop detected (potential O(n*m) complexity)",
+                        description="A loop nested inside another loop can scale poorly on large inputs.",
+                        impact="Execution time grows quadratically as input sizes increase.",
+                        evidence=lines[ln - 1].strip()[:200] if 1 <= ln <= len(lines) else header[:200],
+                        recommendation="Consider indexing the inner collection with a Map or Set for O(1) lookups.",
+                    )
+                )
+            return
+
+        for child in node.children:
+            _walk_ast(child, outer_loop_line, outer_loop_var)
+
+    _walk_ast(tree.root_node, None, "")
+    return findings
+
+
+def _load_env_example_values(repo_root: Path) -> dict[str, str]:
+    """Load simple non-comment KEY=VALUE defaults from `.env.example` for mismatch detection."""
+    env_file = repo_root / ".env.example"
+    if not env_file.is_file():
+        return {}
+    values: dict[str, str] = {}
+    try:
+        raw = env_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, rest = stripped.split("=", 1)
+        val = rest.split("#", 1)[0].strip().strip("'\"")
+        if re.fullmatch(r"[A-Z][A-Z0-9_]+", key.strip()) and val and not val.startswith(("{", "http")):
+            values[key.strip()] = val
+    return values
 
 
 def _is_ellipsis(stmt: ast.stmt) -> bool:

@@ -238,12 +238,21 @@ export const api = {
   // Sandbox
   getSandboxStatus: () => request<SandboxStatus>("/api/sandbox/status"),
 
-  // LLM Provider Toggle (Cloud vs Local Ollama)
+  // LLM Provider Toggle & Encrypted API Keys (Gemini / Groq / Local Ollama)
   getLLMStatus: () => request<LLMStatusResponse>("/api/llm/status"),
   setLLMMode: (payload: { mode: LLMMode; ollama_model?: string; ollama_base_url?: string }) =>
     request<LLMStatusResponse>("/api/llm/mode", {
       method: "PUT",
       body: JSON.stringify(payload),
+    }),
+  saveLLMKey: (payload: { provider: "gemini" | "groq"; api_key: string; model?: string }) =>
+    request<LLMStatusResponse>("/api/llm/keys", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteLLMKey: (provider: "gemini" | "groq") =>
+    request<LLMStatusResponse>(`/api/llm/keys/${provider}`, {
+      method: "DELETE",
     }),
 
   // GitHub
