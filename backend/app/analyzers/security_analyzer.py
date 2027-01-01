@@ -523,6 +523,87 @@ def run_npm_audit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSt
     )
 
 
+def run_pnpm_audit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatus]:
+    """Run optional pnpm audit when pnpm-lock.yaml exists (network-dependent)."""
+    pnpm_bin = shutil.which("pnpm")
+    if not pnpm_bin:
+        return [], ToolExecutionStatus(
+            tool="pnpm-audit",
+            available=False,
+            ran=False,
+            error="pnpm is not installed on PATH.",
+        )
+    if not (repo_root / "pnpm-lock.yaml").is_file():
+        return [], ToolExecutionStatus(
+            tool="pnpm-audit",
+            available=True,
+            ran=False,
+            error="No root pnpm-lock.yaml found.",
+        )
+
+    version = _get_version([pnpm_bin])
+    try:
+        proc = subprocess.run(
+            [pnpm_bin, "audit", "--json"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        raw_out = (proc.stdout or "").strip()
+        payload = json.loads(raw_out) if raw_out.startswith("{") else {}
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        return [], ToolExecutionStatus(
+            tool="pnpm-audit",
+            available=True,
+            ran=False,
+            version=version,
+            error=str(exc)[:250],
+        )
+
+    findings: list[FindingSchema] = []
+    advisories = payload.get("advisories") or {}
+    if isinstance(advisories, dict):
+        for adv_id, info in advisories.items():
+            if not isinstance(info, dict):
+                continue
+            pkg = str(info.get("module_name") or "package")
+            sev_raw = str(info.get("severity") or "moderate").upper()
+            severity = {
+                "CRITICAL": FindingSeverity.CRITICAL,
+                "HIGH": FindingSeverity.HIGH,
+                "MODERATE": FindingSeverity.MEDIUM,
+                "LOW": FindingSeverity.LOW,
+            }.get(sev_raw, FindingSeverity.MEDIUM)
+            title_txt = str(info.get("title") or f"Vulnerability {adv_id}").strip()
+            patched = str(info.get("patched_versions") or "latest patched version")
+            findings.append(
+                FindingSchema(
+                    file="pnpm-lock.yaml",
+                    line_start=1,
+                    line_end=1,
+                    category=FindingCategory.SECURITY,
+                    severity=severity,
+                    confidence=0.95,
+                    title=f"[pnpm:{adv_id}] Vulnerable dependency '{pkg}' ({sev_raw})",
+                    description=title_txt[:600],
+                    impact="Known vulnerabilities in third-party packages can expose the app to exploitation.",
+                    evidence=f"pnpm audit advisory={adv_id}, module={pkg}, vulnerable={info.get('vulnerable_versions', '?')}",
+                    recommendation=f"Upgrade '{pkg}' to {patched}.",
+                    detection_sources=["PNPM_AUDIT"],
+                )
+            )
+
+    return findings, ToolExecutionStatus(
+        tool="pnpm-audit",
+        available=True,
+        ran=True,
+        version=version,
+        findings_count=len(findings),
+    )
+
+
 def run_osv_scanner(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatus]:
     """Run Google OSV-Scanner across all detected lockfiles/manifests and normalize into FindingSchema."""
     bin_path = shutil.which("osv-scanner")

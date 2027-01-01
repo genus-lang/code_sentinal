@@ -18,7 +18,7 @@ from pathlib import Path
 from app.core.config import get_settings
 from app.schemas.finding import FindingSchema
 
-CACHE_RULESET_VERSION = "2026-12-v5"
+CACHE_RULESET_VERSION = "2027-01-v6"
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
 _LOCKFILE_NAMES: tuple[str, ...] = (
     "requirements.txt",

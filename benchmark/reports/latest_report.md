@@ -1,9 +1,9 @@
 # CodeSentinel AI Benchmark Report: `ecommerce_mini`
 
-- **Timestamp**: `2026-12-31T17:57:44.159229+00:00`
+- **Timestamp**: `2027-01-01T10:58:37.262534+00:00`
 - **Ground Truth Issues**: 10
 - **Total Reported Findings**: 12
-- **Review Time**: 3.906s
+- **Review Time**: 3.844s
 - **Estimated LLM Cost**: $0.000000
 
 ## Headline Metrics

@@ -29,6 +29,7 @@ from app.analyzers.security_analyzer import (
     run_npm_audit,
     run_osv_scanner,
     run_pip_audit,
+    run_pnpm_audit,
 )
 from app.schemas.analysis import SecuritySummary, ToolExecutionStatus
 from app.schemas.finding import FindingCategory, FindingSchema, FindingSeverity
@@ -153,9 +154,14 @@ class SecurityReviewAgent:
                     findings.extend(p_findings)
                     tool_statuses.append(p_status)
                 if any(m.kind == "package.json" for m in context_map.manifests):
-                    n_findings, n_status = run_npm_audit(repo_root)
-                    findings.extend(n_findings)
-                    tool_statuses.append(n_status)
+                    if (repo_root / "pnpm-lock.yaml").is_file() and not (repo_root / "package-lock.json").is_file():
+                        pn_findings, pn_status = run_pnpm_audit(repo_root)
+                        findings.extend(pn_findings)
+                        tool_statuses.append(pn_status)
+                    else:
+                        n_findings, n_status = run_npm_audit(repo_root)
+                        findings.extend(n_findings)
+                        tool_statuses.append(n_status)
 
         summary = build_security_summary(findings)
         return findings, tool_statuses, summary
@@ -269,7 +275,11 @@ class SecurityReviewAgent:
             if stripped.startswith(("//", "/*", "*")):
                 continue
 
-            if xss_re.search(line) and not _is_safe_static_dom_write(line, idx - 1, lines, static_string_maps):
+            if (
+                xss_re.search(line)
+                and not _is_safe_static_dom_write(line, idx - 1, lines, static_string_maps)
+                and not _is_shadcn_chart_style_tag(source, lines, idx - 1)
+            ):
                 findings.append(
                     FindingSchema(
                         file=file_path,
@@ -920,6 +930,24 @@ def _is_safe_static_dom_write(line: str, line_idx: int, lines: list[str], static
     return bool(lookup and lookup.group(1) in static_objs)
 
 
+def _is_shadcn_chart_style_tag(source: str, lines: list[str], line_idx: int) -> bool:
+    """Return True for canonical shadcn/ui `ChartStyle` `<style dangerouslySetInnerHTML>` CSS variable blocks."""
+    line = lines[line_idx]
+    if "dangerouslySetInnerHTML" not in line:
+        return False
+    prev_line = lines[line_idx - 1] if line_idx > 0 else ""
+    if not ("<style" in line or "<style" in prev_line):
+        return False
+    window = "\n".join(lines[line_idx : min(len(lines), line_idx + 20)])
+    # Must be the shadcn `THEMES` + `data-chart` + `--color-` CSS custom-property generator with no request input.
+    return (
+        "const THEMES" in source
+        and "data-chart" in window
+        and "--color-" in window
+        and not re.search(r"\b(?:req|request|query|params|searchParams|document\.location|window\.location)\b", window)
+    )
+
+
 def _url_contains_query_secret(url_node: ast.AST) -> bool:
     if isinstance(url_node, ast.JoinedStr):
         literal_text = "".join(
@@ -1251,6 +1279,107 @@ def _analyze_js_node_architecture_security(
                             recommendation="Add `authenticate` (and `requireRole(...)` if admin-only) middleware to this route.",
                         )
                     )
+
+    # 7. NestJS sensitive controller mutations lacking role-based authorization (`@Roles` / `RolesGuard`).
+    if is_controller:
+        class_pos = source.find("export class ")
+        class_header = source[:class_pos] if class_pos != -1 else ""
+        ctrl_match = re.search(r"@Controller\(\s*['\"]([^'\"]*)['\"]\s*\)", class_header)
+        ctrl_prefix = (ctrl_match.group(1) if ctrl_match else "").lower().strip("/")
+        is_privileged_ctrl = any(
+            seg in ctrl_prefix.split("/")
+            for seg in ("admin", "admins", "certificate", "certificates", "system-settings", "settings", "roles")
+        )
+        file_has_role_check = bool(
+            re.search(r"@Roles\(|RolesGuard|AdminGuard|user\.role|isAdmin|SUPER_ADMIN", source)
+        )
+        if is_privileged_ctrl and not file_has_role_check:
+            method_re = re.compile(r"@(Post|Patch|Put|Delete)\(\s*(?:['\"]([^'\"]*)['\"])?\s*\)")
+            for m in method_re.finditer(source):
+                http_method = m.group(1).upper()
+                sub_path = (m.group(2) or "").lower()
+                line_no = source[: m.start()].count("\n") + 1
+                dec_lines = [lines[line_no - 1]] if 1 <= line_no <= len(lines) else []
+                cursor = line_no - 2
+                while cursor >= 0 and lines[cursor].strip().startswith(("@", "//")):
+                    dec_lines.append(lines[cursor])
+                    cursor -= 1
+                dec_window = "\n".join(dec_lines)
+                if "@Public()" in dec_window or "webhook" in sub_path:
+                    continue
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=line_no,
+                        line_end=line_no,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.HIGH,
+                        confidence=0.80,
+                        title=f"Missing role-based authorization on '{http_method} /{ctrl_prefix}' (CWE-862)",
+                        description="This privileged controller mutates sensitive resources without any `@Roles(...)`, `RolesGuard`, or explicit role check in the file.",
+                        impact="Any authenticated lower-privilege user could potentially invoke admin-only mutations.",
+                        evidence=lines[line_no - 1].strip()[:200] if 1 <= line_no <= len(lines) else m.group(0),
+                        recommendation="Enforce explicit role authorization (e.g., `@UseGuards(RolesGuard)` and `@Roles('ADMIN')`).",
+                    )
+                )
+
+    # 8. Upload validation relying solely on client-supplied MIME header (`file.mimetype.startsWith('image/')`).
+    for idx, line in enumerate(lines, start=1):
+        if re.search(r"\bmimetype\.(?:startsWith|includes)\(\s*['\"]image/", line):
+            win_lo = max(0, idx - 5)
+            win_hi = min(len(lines), idx + 12)
+            window = "\n".join(lines[win_lo:win_hi])
+            has_content_check = bool(
+                re.search(r"file-?type|fromBuffer|magic|extname|path\.extname|allow(?:ed)?Ext|svg|image/png|image/jpeg", window, re.IGNORECASE)
+            )
+            if not has_content_check:
+                findings.append(
+                    FindingSchema(
+                        file=file_path,
+                        line_start=idx,
+                        line_end=idx,
+                        category=FindingCategory.SECURITY,
+                        severity=FindingSeverity.MEDIUM,
+                        confidence=0.82,
+                        title="File upload validates client-controlled MIME prefix only (CWE-434)",
+                        description="Checking `mimetype.startsWith('image/')` trusts the client-supplied `Content-Type` header and allows `image/svg+xml` (which can execute JavaScript).",
+                        impact="Attackers may upload spoofed executables or malicious SVGs leading to stored XSS.",
+                        evidence=line.strip()[:200],
+                        recommendation="Validate an explicit safe allowlist (excluding SVG unless sanitized) plus magic-byte sniffing (e.g., `file-type`).",
+                    )
+                )
+
+    # 9. Payment/donation flow missing positive amount validation (`<= 0` / `@IsPositive` / `@Min`).
+    low_name = Path(file_path).name.lower()
+    if any(k in low_name for k in ("donation", "payment", "order", "checkout", "billing")) and re.search(
+        r"\b(?:cashfree|razorpay|stripe|paypal|createOrder|orders\.create)\b", source, re.IGNORECASE
+    ):
+        has_amount_guard = bool(
+            re.search(
+                r"\bamount\s*(?:<=|<)\s*[01]\b|\bamount\s*>\s*0\b|@IsPositive\(|@Min\(\s*[1-9]|Number\.isFinite\(\s*\w*amount|amount\s*===\s*0",
+                source,
+                re.IGNORECASE,
+            )
+        )
+        if not has_amount_guard:
+            for idx, line in enumerate(lines, start=1):
+                if re.search(r"\b(?:order_amount|amount)\s*[:=]\s*(?:dto\.|body\.|req\.body\.|input\.)?amount\b", line):
+                    findings.append(
+                        FindingSchema(
+                            file=file_path,
+                            line_start=idx,
+                            line_end=idx,
+                            category=FindingCategory.SECURITY,
+                            severity=FindingSeverity.HIGH,
+                            confidence=0.78,
+                            title="Payment amount passed without positive bounds validation (CWE-840)",
+                            description="A payment/order creation flow forwards `amount` to the gateway without an obvious `amount <= 0` / `@IsPositive()` / `@Min(1)` check in this file.",
+                            impact="Zero or negative amounts could abuse checkout logic or trigger gateway/accounting anomalies.",
+                            evidence=line.strip()[:200],
+                            recommendation="Reject non-finite, zero, or negative amounts server-side (and compute authoritative totals from the server catalog when applicable).",
+                        )
+                    )
+                    break
 
     return findings
 

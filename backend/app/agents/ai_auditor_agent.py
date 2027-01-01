@@ -1169,7 +1169,7 @@ def _is_grounded_llm_security_false_positive(
 
 
 _TRUNCATION_CLAIM_RE = re.compile(
-    r"\b(?:truncated\s+(?:string|file|code|literal)|incomplete\s+file|cut\s*off)\b",
+    r"\b(?:truncated\s+(?:string|file|code|literal|jsx|tsx)|(?:file|code|output|component)\s+(?:is|appears?|seems?)\s+truncated|incomplete\s+file|cut\s*off|ends?\s+(?:abruptly|prematurely|mid-?(?:string|tag|line|statement))|unexpected\s+end\s+of\s+file)\b",
     re.IGNORECASE,
 )
 _HOST_BIND_CLAIM_RE = re.compile(

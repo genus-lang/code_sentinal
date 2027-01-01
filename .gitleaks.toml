@@ -1,0 +1,18 @@
+# Gitleaks configuration for CodeSentinel AI.
+# Extends default secret detection rules and allowlists ONLY the single
+# historical synthetic fixture created to test secret detection itself.
+
+title = "CodeSentinel AI Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Historical synthetic API_SECRET test fixture in commit a42e8dd (not a real credential)"
+condition = "AND"
+commits = [
+  "a42e8dd9d95d2e01e98339e7c48d54c93a5f59d1",
+]
+paths = [
+  '''^backend/tests/test_phase12_reliability\.py$''',
+]

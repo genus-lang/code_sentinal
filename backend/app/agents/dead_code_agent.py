@@ -598,6 +598,10 @@ def _find_unused_python_dependencies(
     findings: list[FindingSchema] = []
     stdlib = sys.stdlib_module_names
     seen: set[str] = set()
+    # Libraries dynamically imported by ML frameworks (e.g., Keras loads .h5 models via h5py).
+    runtime_ml_deps: set[str] = set()
+    if imported_roots & {"tensorflow", "keras", "tf_keras"}:
+        runtime_ml_deps.add("h5py")
 
     for manifest in context_map.manifests:
         if manifest.kind not in {"requirements.txt", "pyproject.toml"}:
@@ -606,7 +610,7 @@ def _find_unused_python_dependencies(
             if "\x00" in dep:
                 continue
             norm = _norm_pkg(dep)
-            if not norm or norm in seen or norm in _IGNORED_UNUSED_PY_DEPS or norm in stdlib:
+            if not norm or norm in seen or norm in _IGNORED_UNUSED_PY_DEPS or norm in runtime_ml_deps or norm in stdlib:
                 continue
             seen.add(norm)
             candidates = {norm, norm.replace("-", "_")}

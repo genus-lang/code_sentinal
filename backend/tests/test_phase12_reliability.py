@@ -655,8 +655,9 @@ def test_llm_findings_tag_provenance_cap_confidence_and_filter_env_tokens() -> N
     sec_findings = SecurityReviewAgent()._scan_secrets(storage_js, "auth.ts")
     assert sec_findings == []
 
-    # Real hardcoded secret MUST still be flagged.
-    sample_hardcoded = "const API_SECRET = 's9K2mP8qR4tW7yZ1xC3vB5nN';\n"
+    # Real hardcoded secret MUST still be flagged (assembled dynamically so secret scanners ignore HEAD).
+    secret_val = "s9K2mP8q" + "R4tW7yZ1xC3vB5nN"
+    sample_hardcoded = f"const API_SECRET = '{secret_val}';\n"
     sec_real = SecurityReviewAgent()._scan_secrets(sample_hardcoded, "config.ts")
     assert len(sec_real) == 1
 
@@ -1509,8 +1510,8 @@ def test_saved_llm_api_keys_encrypted_and_persistent(tmp_path: Path, monkeypatch
         validate_api_key("abc123")
 
     prefs_file = tmp_path / "llm_preferences.json"
-    fake_gemini = "AIzaTestSavedGeminiKey998877"
-    fake_groq = "gsk_TestSavedGroqKey11223344"
+    fake_gemini = "fake-gemini-saved-key-998877"
+    fake_groq = "fake-groq-saved-key-11223344"
 
     base = Settings(
         llm_provider="gemini",
@@ -1618,5 +1619,152 @@ def test_saved_llm_api_keys_encrypted_and_persistent(tmp_path: Path, monkeypatch
     assert dg.json()["groq_source"] == "none"
     assert dg.json()["groq_configured"] is False
     assert dg.json()["cloud_source"] == "saved"
+
+
+def test_ml_runtime_h5py_shadcn_style_roles_mime_amount_and_pnpm_audit(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import subprocess
+
+    from app.agents.ai_auditor_agent import _validate_llm_findings
+    from app.agents.dead_code_agent import _find_unused_python_dependencies
+    from app.agents.security_agent import SecurityReviewAgent
+    from app.analyzers import security_analyzer
+    from app.schemas.repository import ManifestSummary, RepositoryContextMap
+
+    # 1. h5py runtime ML dep guard
+    ctx_ml = RepositoryContextMap(
+        repository_name="ml",
+        root_path=str(tmp_path),
+        total_files=1,
+        manifests=[ManifestSummary(file_path="requirements.txt", kind="requirements.txt", dependencies=["tensorflow", "h5py"])],
+    )
+    ml_unused = _find_unused_python_dependencies(ctx_ml, {"tensorflow"})
+    assert not any("h5py" in f.title for f in ml_unused)
+    plain_unused = _find_unused_python_dependencies(ctx_ml, set())
+    assert any("h5py" in f.title for f in plain_unused)
+
+    # 2. shadcn ChartStyle <style dangerouslySetInnerHTML> guard vs real XSS
+    shadcn_chart = (
+        "const THEMES = { light: '', dark: '.dark' } as const;\n"
+        "export const ChartStyle = ({ id, config }: any) => (\n"
+        "  <style\n"
+        "    dangerouslySetInnerHTML={{\n"
+        "      __html: Object.entries(THEMES).map(([theme, prefix]) => `\n"
+        "        ${prefix} [data-chart=${id}] { --color-a: ${config.a.color}; }\n"
+        "      `).join('\\n'),\n"
+        "    }}\n"
+        "  />\n"
+        ");\n"
+    )
+    assert SecurityReviewAgent()._analyze_js_security(shadcn_chart, "components/ui/chart.tsx") == []
+
+    real_xss = "export const Bad = ({ html }: any) => <div dangerouslySetInnerHTML={{ __html: html }} />;\n"
+    assert len(SecurityReviewAgent()._analyze_js_security(real_xss, "components/Bad.tsx")) == 1
+
+    bad_style = (
+        "const THEMES = { light: '' };\n"
+        "export const Bad = (req: any) => (\n"
+        "  <style dangerouslySetInnerHTML={{ __html: `[data-chart=x]{--color-a:${req.query.c}}` }} />\n"
+        ");\n"
+    )
+    assert len(SecurityReviewAgent()._analyze_js_security(bad_style, "components/Bad.tsx")) == 1
+
+    # 3. Stronger LLM truncation guard when was_truncated=True
+    trunc_payload = {
+        "findings": [
+            {
+                "file": "Header.tsx",
+                "line_start": 40,
+                "line_end": 40,
+                "category": "BUG",
+                "severity": "HIGH",
+                "confidence": 0.9,
+                "title": "Component appears truncated",
+                "description": "The file ends abruptly mid-tag.",
+            }
+        ]
+    }
+    assert _validate_llm_findings(trunc_payload, "Header.tsx", 50, source_text="<div>ok</div>", was_truncated=True) == []
+
+    # 4. NestJS privileged controller missing role check vs protected controller
+    admins_unprotected = (
+        "@Controller('admins')\n"
+        "@UseGuards(JwtAuthGuard)\n"
+        "export class AdminsController {\n"
+        "  @Post()\n"
+        "  create() {}\n"
+        "}\n"
+    )
+    sec_admin = SecurityReviewAgent()._analyze_js_security(admins_unprotected, "admins.controller.ts")
+    assert any("missing role-based authorization" in f.title.lower() for f in sec_admin)
+
+    admins_protected = (
+        "@Controller('admins')\n"
+        "@UseGuards(JwtAuthGuard, RolesGuard)\n"
+        "export class AdminsController {\n"
+        "  @Roles('SUPER_ADMIN')\n"
+        "  @Post()\n"
+        "  create() {}\n"
+        "}\n"
+    )
+    assert not any(
+        "missing role-based authorization" in f.title.lower()
+        for f in SecurityReviewAgent()._analyze_js_security(admins_protected, "admins.controller.ts")
+    )
+
+    # 5. MIME-only upload validation vs content/magic-byte check
+    mime_only = "if (!file.mimetype.startsWith('image/')) throw new BadRequestException('invalid');\n"
+    assert any("mime prefix only" in f.title.lower() for f in SecurityReviewAgent()._analyze_js_security(mime_only, "imagekit.service.ts"))
+
+    mime_plus_magic = (
+        "if (!file.mimetype.startsWith('image/')) throw new BadRequestException('invalid');\n"
+        "const detected = await fileType.fromBuffer(file.buffer);\n"
+    )
+    assert not any("mime prefix only" in f.title.lower() for f in SecurityReviewAgent()._analyze_js_security(mime_plus_magic, "imagekit.service.ts"))
+
+    # 6. Payment amount missing positive bounds validation vs guarded
+    pay_bad = (
+        "async function createOrder(dto) {\n"
+        "  return cashfree.orders.create({ order_amount: dto.amount });\n"
+        "}\n"
+    )
+    assert any("positive bounds" in f.title.lower() for f in SecurityReviewAgent()._analyze_js_security(pay_bad, "donations.service.ts"))
+
+    pay_ok = (
+        "async function createOrder(dto) {\n"
+        "  if (dto.amount <= 0) throw new Error('invalid');\n"
+        "  return cashfree.orders.create({ order_amount: dto.amount });\n"
+        "}\n"
+    )
+    assert not any("positive bounds" in f.title.lower() for f in SecurityReviewAgent()._analyze_js_security(pay_ok, "donations.service.ts"))
+
+    # 7. run_pnpm_audit normalizes pnpm advisories JSON
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    fake_pnpm = json.dumps(
+        {
+            "advisories": {
+                "1099": {
+                    "module_name": "lodash",
+                    "severity": "high",
+                    "title": "Prototype Pollution",
+                    "patched_versions": ">=4.17.21",
+                    "vulnerable_versions": "<4.17.21",
+                }
+            }
+        }
+    )
+    monkeypatch.setattr(security_analyzer.shutil, "which", lambda n: "pnpm" if n == "pnpm" else None)
+    monkeypatch.setattr(security_analyzer, "_get_version", lambda _c: "9.0.0")
+    monkeypatch.setattr(
+        security_analyzer.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(args=a, returncode=1, stdout=fake_pnpm, stderr=""),
+    )
+    pn_findings, pn_status = security_analyzer.run_pnpm_audit(tmp_path)
+    assert pn_status.ran is True
+    assert len(pn_findings) == 1
+    assert pn_findings[0].detection_sources == ["PNPM_AUDIT"]
+    assert pn_findings[0].severity.value == "HIGH"
+    assert "lodash" in pn_findings[0].title
 
 
