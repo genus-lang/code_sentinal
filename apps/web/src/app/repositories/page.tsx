@@ -61,13 +61,17 @@ function RepositoriesInner() {
       setGhConnection(conn);
       if (!initializedModeRef.current) {
         initializedModeRef.current = true;
-        // Auto-show the direct GitHub repo picker when linked, or URL intake when not linked.
-        setMode(conn.connected ? "github" : "url");
+        // Preserve GitHub tab if redirected back from OAuth/error query param.
+        if (searchParams.get("github")) {
+          setMode("github");
+        } else {
+          setMode(conn.connected ? "github" : "url");
+        }
       }
     } catch {
       // gracefully show empty state if offline
     }
-  }, []);
+  }, [searchParams]);
 
   React.useEffect(() => {
     void loadData();
@@ -137,7 +141,7 @@ function RepositoriesInner() {
   const handleFileChosen = async (file: File) => {
     setUploadError(null);
     const isZip = file.name.toLowerCase().endsWith(".zip");
-    const isSource = /\.(py|js|jsx|ts|tsx|mjs|cjs|go|rs|java|c|cpp|h|rb|php|cs|sql)$/i.test(file.name);
+    const isSource = /\.(py|pyi|js|jsx|ts|tsx|mjs|cjs|mts|cts|go|rs|java|kt|c|cpp|cc|h|hpp|rb|php|cs|swift|scala|sql|sh)$/i.test(file.name);
     if (!isZip && !isSource) {
       setUploadError("Please select a .zip archive or a supported source file (.py, .js, .ts, etc.).");
       return;
@@ -147,6 +151,8 @@ function RepositoriesInner() {
       return;
     }
 
+    // Abort any in-flight upload before starting a new one to prevent races.
+    abortRef.current?.abort();
     setUploadFile(file);
     setUploadProgress(0);
     setUploading(true);
@@ -343,7 +349,10 @@ function RepositoriesInner() {
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") fileInputRef.current?.click();
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
               }}
               className={cn(
                 "flex flex-col items-center justify-center rounded-lg border-2 border-dashed px-6 py-10 text-center transition-colors cursor-pointer",
@@ -375,7 +384,8 @@ function RepositoriesInner() {
                 ref={fileInputRef}
                 type="file"
                 className="hidden"
-                accept=".zip,.py,.js,.jsx,.ts,.tsx,.mjs,.cjs,.go,.rs,.java,.c,.cpp,.rb,.php,.cs,.sql"
+                accept=".zip,.py,.pyi,.js,.jsx,.ts,.tsx,.mjs,.cjs,.mts,.cts,.go,.rs,.java,.kt,.c,.cpp,.cc,.h,.hpp,.rb,.php,.cs,.swift,.scala,.sql,.sh"
+                onClick={(e) => e.stopPropagation()}
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f) void handleFileChosen(f);

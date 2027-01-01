@@ -32,8 +32,14 @@ storage/cache/*
 !storage/cache/.gitkeep
 storage/llm_preferences.json
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
+*.sqlite-shm
+*.sqlite-wal
 *.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 *.tsbuildinfo
 
 # Logs & OS

@@ -20,7 +20,7 @@ function buildSideBySideRows(original: string, modified: string): DiffRow[] {
   let rightLine = 1;
 
   for (const part of parts) {
-    const rawLines = part.value.replace(/\n$/, "").split("\n");
+    const rawLines = part.value.replace(/\r?\n$/, "").split(/\r?\n/);
     if (part.value === "") continue;
 
     if (part.added) {
@@ -75,6 +75,14 @@ export function CodeDiffViewer({
 }: CodeDiffViewerProps) {
   const [mobilePane, setMobilePane] = React.useState<"proposed" | "original">("proposed");
   const [copied, setCopied] = React.useState<"orig" | "mod" | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   const rows = React.useMemo(
     () => buildSideBySideRows(originalCode, modifiedCode),
@@ -88,8 +96,12 @@ export function CodeDiffViewer({
   const copyCode = async (which: "orig" | "mod") => {
     try {
       await navigator.clipboard.writeText(which === "orig" ? originalCode : modifiedCode);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       setCopied(which);
-      window.setTimeout(() => setCopied(null), 1500);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(null);
+        copyTimerRef.current = null;
+      }, 1500);
     } catch {
       // clipboard blocked
     }
@@ -160,6 +172,7 @@ export function CodeDiffViewer({
             Editing proposed code directly. Saving recalculates the diff and clears prior validation/approval status.
           </div>
           <textarea
+            aria-label="Edit proposed code"
             value={modifiedCode}
             onChange={(e) => onChangeModified(e.target.value)}
             spellCheck={false}

@@ -29,14 +29,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = React.useState<ToastItem[]>([]);
   const [searchOpen, setSearchOpen] = React.useState(false);
 
+  const timersRef = React.useRef<Map<string, number>>(new Map());
+
   React.useEffect(() => {
-    const saved = window.localStorage.getItem("cs-theme") as Theme | null;
+    let saved: Theme | null = null;
+    try {
+      saved = window.localStorage.getItem("cs-theme") as Theme | null;
+    } catch {
+      saved = null;
+    }
     if (saved === "light" || saved === "dark") {
       setTheme(saved);
       document.documentElement.setAttribute("data-theme", saved);
     } else {
       document.documentElement.setAttribute("data-theme", "dark");
     }
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
   }, []);
 
   React.useEffect(() => {
@@ -54,20 +68,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTheme((prev) => {
       const next: Theme = prev === "dark" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", next);
-      window.localStorage.setItem("cs-theme", next);
+      try {
+        window.localStorage.setItem("cs-theme", next);
+      } catch {
+        // storage restricted
+      }
       return next;
     });
   }, []);
 
   const dismiss = React.useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    const t = timersRef.current.get(id);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      timersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
   const toast = React.useCallback(
     (item: Omit<ToastItem, "id">) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       setToasts((prev) => [...prev.slice(-3), { ...item, id }]);
-      window.setTimeout(() => dismiss(id), 4200);
+      const timer = window.setTimeout(() => dismiss(id), 4200);
+      timersRef.current.set(id, timer);
     },
     [dismiss],
   );

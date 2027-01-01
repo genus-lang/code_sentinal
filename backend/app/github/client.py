@@ -11,11 +11,12 @@ from __future__ import annotations
 import base64
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
 from app.core.config import Settings, get_settings
+from app.core.security import is_safe_relative_path
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._\-]{1,100}$")
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/\-]{1,120}$")
@@ -62,7 +63,8 @@ class GitHubClient:
         self._transport = transport
 
         parsed = urlparse(self.api_base)
-        if parsed.scheme != "https" and (parsed.hostname or "") not in {"localhost", "127.0.0.1"}:
+        is_local_http = parsed.scheme == "http" and (parsed.hostname or "") in {"localhost", "127.0.0.1", "::1"}
+        if parsed.scheme != "https" and not is_local_http:
             raise GitHubAPIError("GitHub API base URL must use HTTPS.")
 
     @property
@@ -100,7 +102,12 @@ class GitHubClient:
                     params=params,
                 )
                 resp.raise_for_status()
-                return resp.json() if resp.content else {}
+                if not resp.content:
+                    return {}
+                try:
+                    return resp.json()
+                except ValueError as exc:
+                    raise GitHubAPIError(f"GitHub API returned invalid JSON for {method} {path}.") from exc
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             raise GitHubAPIError(f"GitHub API returned HTTP {status} for {method} {path}.") from exc
@@ -130,12 +137,19 @@ class GitHubClient:
             require_auth=True,
         )
 
+    def _encode_repo_path(self, file_path: str) -> str:
+        rel = file_path.replace("\\", "/").lstrip("/")
+        if not is_safe_relative_path(rel):
+            raise GitHubAPIError("Invalid repository file path.")
+        return "/".join(quote(seg, safe="") for seg in rel.split("/") if seg)
+
     def get_file_sha(self, owner: str, repo: str, file_path: str, ref: str) -> str | None:
         self._check_repo(owner, repo)
+        encoded_path = self._encode_repo_path(file_path)
         try:
             data = self._request(
                 "GET",
-                f"/repos/{owner}/{repo}/contents/{file_path.lstrip('/')}",
+                f"/repos/{owner}/{repo}/contents/{encoded_path}",
                 params={"ref": ref},
             )
             return str(data["sha"]) if isinstance(data, dict) and data.get("sha") else None
@@ -144,9 +158,10 @@ class GitHubClient:
 
     def get_file_content(self, owner: str, repo: str, file_path: str, ref: str) -> str:
         self._check_repo(owner, repo)
+        encoded_path = self._encode_repo_path(file_path)
         data = self._request(
             "GET",
-            f"/repos/{owner}/{repo}/contents/{file_path.lstrip('/')}",
+            f"/repos/{owner}/{repo}/contents/{encoded_path}",
             params={"ref": ref},
         )
         raw_b64 = str(data.get("content") or "") if isinstance(data, dict) else ""
@@ -166,6 +181,7 @@ class GitHubClient:
     ) -> str | None:
         self._check_repo(owner, repo)
         validate_branch_name(branch)
+        encoded_path = self._encode_repo_path(file_path)
         encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
         payload: dict[str, Any] = {
             "message": message,
@@ -176,7 +192,7 @@ class GitHubClient:
             payload["sha"] = existing_sha
         data = self._request(
             "PUT",
-            f"/repos/{owner}/{repo}/contents/{file_path.lstrip('/')}",
+            f"/repos/{owner}/{repo}/contents/{encoded_path}",
             json_body=payload,
             require_auth=True,
         )

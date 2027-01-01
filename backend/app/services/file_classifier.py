@@ -78,7 +78,10 @@ def _looks_like_natural_language_prompt(source: str, language: str) -> bool:
         s = raw.strip()
         if not s:
             continue
-        if language != "python":
+        if language == "python":
+            if s.startswith("#"):
+                continue
+        else:
             if in_block_comment:
                 if "*/" in s:
                     in_block_comment = False

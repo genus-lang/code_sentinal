@@ -13,7 +13,8 @@ export type ValidationStatus = "NOT_TESTED" | "PASSED" | "FAILED" | "PARTIAL";
 export type RemovalSafety =
   | "SAFE_TO_REMOVE"
   | "POTENTIALLY_UNUSED"
-  | "UNSAFE_TO_REMOVE";
+  | "UNSAFE_TO_REMOVE"
+  | "EXTERNALLY_REFERENCED";
 
 export type VerificationTier = "CONFIRMED" | "LIKELY" | "POTENTIAL" | "UNVERIFIED";
 
@@ -114,10 +115,15 @@ export interface KnowledgeGraphSummary {
   indexed_files: number;
   call_edges: number;
   import_edges: number;
+  inheritance_edges?: number;
   circular_dependencies: number;
   route_count: number;
   db_model_count: number;
   test_mapped_files: number;
+  framework_hook_symbols?: number;
+  dynamic_import_files?: number;
+  unresolved_imports?: number;
+  completeness_note?: string;
 }
 
 export interface PlannedAgentTask {

@@ -160,6 +160,8 @@ class ContextBuilder:
 
         code_block = neutralize_untrusted_code(truncated_source, target.path, with_line_numbers=True)
 
+        import json as _json
+
         instructions = (
             "Review the file strictly for real correctness bugs, hallucinated/nonexistent APIs or imports, "
             "incomplete/placeholder implementations, missing error handling, unnecessary abstractions, "
@@ -169,7 +171,7 @@ class ContextBuilder:
             "{\n"
             '  "findings": [\n'
             "    {\n"
-            f'      "file": "{target.path}",\n'
+            f'      "file": {_json.dumps(target.path)},\n'
             '      "line_start": 1,\n'
             '      "line_end": 1,\n'
             '      "category": "BUG | SECURITY | DEAD_CODE | OPTIMIZATION | AI_QUALITY",\n'

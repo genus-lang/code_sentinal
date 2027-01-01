@@ -34,7 +34,7 @@ export function Topbar({ onOpenMobile }: { onOpenMobile: () => void }) {
       .then((res) => {
         if (!mounted) return;
         setApiOnline(res.status === "ok");
-        setPhaseLabel(`v0.${res.phase}.0`);
+        setPhaseLabel(res.phase === "12" ? "v1.2.0" : `p${res.phase}`);
       })
       .catch(() => {
         if (mounted) setApiOnline(false);

@@ -13,10 +13,11 @@ Lifecycle:
 
 from __future__ import annotations
 
+import re
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy.orm import Session
@@ -145,7 +146,7 @@ class AnalysisOrchestrator:
             status="RUNNING",
             scan_mode=cfg.scan_mode,
             commit_sha=commit_sha,
-            started_at=datetime.now(timezone.utc),
+            started_at=datetime.now(UTC),
         )
         db.add(job)
         db.commit()
@@ -234,10 +235,10 @@ class AnalysisOrchestrator:
                                 reason="All files & dependency lockfiles matched SHA-256 cache.",
                             ),
                         )
-                    # Invalidate reverse dependents of changed files for safety.
+                    # Invalidate reverse dependents of changed files scoped to this agent only.
                     changed = cache.detect_changed_files(agent_key, file_hashes)
                     if changed:
-                        cache.invalidate_files(kg.get_transitive_dependents(changed))
+                        cache.invalidate_files(kg.get_transitive_dependents(changed), agent_name=agent_key)
                 found, t_list = self.bug_agent.analyze(
                     repo_root=repo_root,
                     context_map=context_map,
@@ -288,7 +289,7 @@ class AnalysisOrchestrator:
                         )
                     changed = cache.detect_changed_files(agent_key, file_hashes)
                     if changed:
-                        cache.invalidate_files(kg.get_transitive_dependents(changed))
+                        cache.invalidate_files(kg.get_transitive_dependents(changed), agent_name=agent_key)
                 found, t_list, _ = self.security_agent.analyze(
                     repo_root=repo_root,
                     context_map=context_map,
@@ -365,7 +366,8 @@ class AnalysisOrchestrator:
                         run_vulture_tool=cfg.enable_static_analysis,
                     )
                     if dead_code_summary.dynamic_behavior_detected or kg.dynamic_import_files or any(
-                        "eval" in f.title.lower() or "dynamic" in f.title.lower() for f in raw_findings
+                        re.search(r"\b(?:eval|exec|importlib|__import__|getattr|setattr)\b", f.title.lower())
+                        for f in raw_findings
                     ):
                         for item in dc_findings:
                             t_l = item.title.lower()
@@ -460,6 +462,7 @@ class AnalysisOrchestrator:
             # Sync dead_code_summary after Evidence Validator protection.
             if dead_code_summary is not None:
                 dc_only = [f for f in validated if f.category == FindingCategory.DEAD_CODE]
+                dead_code_summary.total_candidates = len(dc_only)
                 dead_code_summary.safe_to_remove = sum(
                     1 for f in dc_only if f.removal_safety == RemovalSafety.SAFE_TO_REMOVE
                 )
@@ -543,7 +546,7 @@ class AnalysisOrchestrator:
             job.evidence_summary = evidence_summary.model_dump()
             job.agent_executions = [r.model_dump() for r in agent_records]
             job.duration_ms = round((time.monotonic() - t_start) * 1000, 2)
-            job.completed_at = datetime.now(timezone.utc)
+            job.completed_at = datetime.now(UTC)
             db.commit()
             db.refresh(job)
             return job, tools, ai_summary, dead_code_summary, security_summary
@@ -551,7 +554,7 @@ class AnalysisOrchestrator:
             job.status = "FAILED"
             job.error_message = str(exc)[:500]
             job.duration_ms = round((time.monotonic() - t_start) * 1000, 2)
-            job.completed_at = datetime.now(timezone.utc)
+            job.completed_at = datetime.now(UTC)
             db.commit()
             db.refresh(job)
             raise

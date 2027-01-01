@@ -31,6 +31,7 @@ import stat
 import subprocess
 import uuid
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -183,12 +184,15 @@ class RepositoryIntakeService:
                         raise IntakeError(f"Path traversal blocked for entry: {info.filename}")
 
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info, "r") as src, target.open("wb") as dst:
-                        while chunk := src.read(65536):
-                            total_actual_bytes += len(chunk)
-                            if total_actual_bytes > self.settings.max_extracted_bytes:
-                                raise IntakeError("Decompressed archive exceeded total size limit.")
-                            dst.write(chunk)
+                    try:
+                        with zf.open(info, "r") as src, target.open("wb") as dst:
+                            while chunk := src.read(65536):
+                                total_actual_bytes += len(chunk)
+                                if total_actual_bytes > self.settings.max_extracted_bytes:
+                                    raise IntakeError("Decompressed archive exceeded total size limit.")
+                                dst.write(chunk)
+                    except (RuntimeError, NotImplementedError, zlib.error, zipfile.LargeZipFile) as exc:
+                        raise IntakeError(f"Could not extract ZIP entry '{info.filename}': {exc}") from exc
 
             root_path = _unwrap_single_root_dir(workspace)
             return IntakeResult(
@@ -207,7 +211,10 @@ class RepositoryIntakeService:
         if len(content) > self.settings.max_single_file_bytes:
             raise IntakeError("Uploaded source file exceeds the maximum single-file size limit.")
 
-        safe_filename = sanitize_name(Path(filename).name, fallback="source.txt")
+        raw_leaf = Path(filename.replace("\\", "/")).name
+        if is_secret_file(Path(raw_leaf)):
+            raise IntakeError("Secret/credential files cannot be uploaded for analysis.")
+        safe_filename = sanitize_name(raw_leaf, fallback="source.txt")
         if is_secret_file(Path(safe_filename)):
             raise IntakeError("Secret/credential files cannot be uploaded for analysis.")
 
@@ -251,6 +258,8 @@ class RepositoryIntakeService:
             raise IntakeError("Only HTTPS repository URLs are permitted.")
         if parsed.username or parsed.password:
             raise IntakeError("Embedded credentials in repository URLs are not allowed.")
+        if parsed.port not in {None, 443}:
+            raise IntakeError("Only standard HTTPS port 443 is permitted for Git URLs.")
 
         host = (parsed.hostname or "").lower()
         if not host:
@@ -297,13 +306,19 @@ class RepositoryIntakeService:
         clean_url, derived, _branch = self.normalize_and_validate_git_url(url)
         return clean_url, derived
 
-    def _base_git_args(self, clean_url: str, token_override: str | None = None) -> list[str]:
-        args = [
+    def _base_git_args(self) -> list[str]:
+        return [
             "git",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
-            "protocol.file.allow=never",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "http.followRedirects=false",
             "-c",
             "core.symlinks=false",
             "-c",
@@ -313,24 +328,31 @@ class RepositoryIntakeService:
             "-c",
             "core.autocrlf=false",
         ]
-        # Attach linked GitHub account token (or env fallback) safely via HTTP header.
+
+    def _git_env_for_url(self, clean_url: str, token_override: str | None = None) -> dict[str, str]:
+        env = _safe_git_env()
         host = (urlparse(clean_url).hostname or "").lower()
         token = (token_override if token_override is not None else self.settings.github_token).strip()
         if host == "github.com" and token:
             b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
-            args.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: Basic {b64}"])
-        return args
+            # Pass auth header via env instead of argv so tokens are not exposed in process listings.
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+            env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: Basic {b64}"
+        return env
 
     def _detect_default_branch(self, clean_url: str, token_override: str | None = None) -> str | None:
-        cmd = [*self._base_git_args(clean_url, token_override), "ls-remote", "--symref", clean_url, "HEAD"]
+        cmd = [*self._base_git_args(), "ls-remote", "--symref", clean_url, "HEAD"]
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=20,
                 check=False,
-                env=_safe_git_env(),
+                env=self._git_env_for_url(clean_url, token_override),
             )
             if proc.returncode != 0:
                 return None
@@ -349,7 +371,7 @@ class RepositoryIntakeService:
     ) -> bool:
         """Select code/config/manifest files via sparse-checkout (NEVER pass --long on blob-less clones!)."""
         ls_proc = subprocess.run(
-            [*self._base_git_args(clean_url, token_override), "-C", str(repo_dir), "ls-tree", "-r", "--name-only", "--full-tree", "-z", "HEAD"],
+            [*self._base_git_args(), "-C", str(repo_dir), "ls-tree", "-r", "--name-only", "--full-tree", "-z", "HEAD"],
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -402,19 +424,56 @@ class RepositoryIntakeService:
         sparse_file = repo_dir / ".git" / "info" / "sparse-checkout"
         sparse_file.parent.mkdir(parents=True, exist_ok=True)
         escaped_lines = [
-            "/" + re.sub(r"([\[\]*?!\\])", r"\\\1", p) for p in selected_paths
+            "/" + re.sub(r"([\[\]*?!\\])", r"\\\1", p).replace("#", r"\#")
+            for p in selected_paths
+            if "\n" not in p and "\r" not in p
         ]
         sparse_file.write_text("\n".join(escaped_lines) + "\n", encoding="utf-8")
 
         co_proc = subprocess.run(
-            [*self._base_git_args(clean_url, token_override), "-C", str(repo_dir), "checkout", "--quiet", "HEAD"],
+            [*self._base_git_args(), "-C", str(repo_dir), "checkout", "--quiet", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
             env=git_env,
         )
         return co_proc.returncode == 0
+
+    def _enforce_clone_limits_and_cleanup(self, repo_dir: Path) -> None:
+        """Remove symlinks/secrets/ignored dirs and enforce file-count & extracted-byte limits."""
+        resolved_root = repo_dir.resolve()
+        total_files = 0
+        total_bytes = 0
+        for cur, dirs, files in os.walk(repo_dir):
+            cur_path = Path(cur)
+            dirs[:] = [d for d in dirs if d != ".git" and not should_ignore_dir(d)]
+            for fname in files:
+                fp = cur_path / fname
+                if fp.is_symlink():
+                    fp.unlink(missing_ok=True)
+                    continue
+                if is_secret_file(fp):
+                    fp.unlink(missing_ok=True)
+                    continue
+                try:
+                    resolved = fp.resolve()
+                    if not resolved.is_relative_to(resolved_root):
+                        fp.unlink(missing_ok=True)
+                        continue
+                    size = fp.stat().st_size
+                except OSError:
+                    continue
+                total_files += 1
+                total_bytes += size
+                if total_files > self.settings.max_file_count:
+                    raise IntakeError(f"Cloned repository exceeds maximum file count ({self.settings.max_file_count}).")
+                if total_bytes > self.settings.max_extracted_bytes:
+                    raise IntakeError(
+                        f"Cloned repository exceeds maximum extracted size ({self.settings.max_extracted_size_mb} MB)."
+                    )
 
     def ingest_git_url(
         self,
@@ -435,11 +494,11 @@ class RepositoryIntakeService:
         repo_id = str(uuid.uuid4())
         workspace = self._allocate_workspace(repo_id)
         repo_dir = workspace / "repo"
-        git_env = _safe_git_env()
+        git_env = self._git_env_for_url(clean_url, token_override)
         timeout = self.settings.git_clone_timeout_seconds
 
         def _clone_attempt(branch_name: str, partial: bool) -> subprocess.CompletedProcess[str]:
-            cmd = [*self._base_git_args(clean_url, token_override), "clone", "--depth", "1", "--single-branch"]
+            cmd = [*self._base_git_args(), "clone", "--depth", "1", "--single-branch"]
             if partial:
                 cmd.extend(["--filter=blob:none", "--no-checkout"])
             cmd.extend(["--branch", branch_name, "--", clean_url, str(repo_dir)])
@@ -447,6 +506,8 @@ class RepositoryIntakeService:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
                 env=git_env,
@@ -500,6 +561,8 @@ class RepositoryIntakeService:
             git_dir = repo_dir / ".git"
             if git_dir.exists():
                 _force_rmtree(git_dir)
+
+            self._enforce_clone_limits_and_cleanup(repo_dir)
 
             return IntakeResult(
                 repository_id=repo_id,
@@ -562,12 +625,12 @@ def _safe_git_env() -> dict[str, str]:
         "WINDIR",
         "TEMP",
         "TMP",
-        "HOME",
-        "USERPROFILE",
         "SSL_CERT_FILE",
     )
     env = {k: os.environ[k] for k in allowed_keys if k in os.environ}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
     return env
 
 

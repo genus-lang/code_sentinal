@@ -165,6 +165,7 @@ class DockerSandboxRunner:
         workspace_dir: Path,
         command: list[str],
         timeout_seconds: int | None = None,
+        probe_override: DockerProbe | None = None,
     ) -> SandboxExecutionResult:
         """Execute a validation command inside the hardened Docker sandbox.
 
@@ -173,7 +174,7 @@ class DockerSandboxRunner:
         - Runs in an isolated subprocess only when `SANDBOX_ALLOW_LOCAL_FALLBACK=true`.
         """
         timeout = timeout_seconds or self.settings.sandbox_timeout_seconds
-        probe = self.probe_docker()
+        probe = probe_override if probe_override is not None else self.probe_docker()
 
         if probe.daemon_running and probe.image_available:
             return self._run_docker(workspace_dir, command, timeout)
@@ -212,6 +213,8 @@ class DockerSandboxRunner:
                 docker_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
@@ -258,7 +261,7 @@ class DockerSandboxRunner:
 
         safe_env = {
             k: os.environ[k]
-            for k in ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "TEMP", "TMP")
+            for k in ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR")
             if k in os.environ
         }
         safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -273,6 +276,8 @@ class DockerSandboxRunner:
                 env=safe_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
@@ -312,3 +317,37 @@ def _kill_container(container_name: str) -> None:
             timeout=10,
             check=False,
         )
+
+
+def copy_repo_safely(src_root: Path, dst_root: Path) -> None:
+    """Copy a repository into a temp workspace while skipping symlinks and ignored bulky dirs.
+
+    Also sets readable modes (0o755 dirs, 0o644 files) so Docker's non-root UID 10001 can read mounts.
+    """
+    from app.core.security import should_ignore_dir
+
+    resolved_src = src_root.resolve()
+    dst_root.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        dst_root.chmod(0o755)
+    for cur, dirs, files in os.walk(resolved_src, followlinks=False):
+        cur_path = Path(cur)
+        dirs[:] = [d for d in dirs if not should_ignore_dir(d) and not (cur_path / d).is_symlink()]
+        rel_dir = cur_path.relative_to(resolved_src)
+        target_dir = dst_root / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            target_dir.chmod(0o755)
+        for fname in files:
+            src_file = cur_path / fname
+            if src_file.is_symlink():
+                continue
+            try:
+                if not src_file.resolve().is_relative_to(resolved_src):
+                    continue
+                dst_file = target_dir / fname
+                shutil.copyfile(src_file, dst_file)
+                with contextlib.suppress(OSError):
+                    dst_file.chmod(0o644)
+            except OSError:
+                continue

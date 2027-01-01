@@ -22,6 +22,7 @@ from app.core.config import Settings
 from app.core.llm_runtime import get_effective_llm_settings
 from app.core.prompt_guard import HARDENED_SYSTEM_PROMPT, neutralize_untrusted_code
 from app.models.entities import Finding
+from app.sandbox.docker_runner import copy_repo_safely
 from app.schemas.finding import FindingCategory, RemovalSafety
 from app.services.llm_client import LLMClient, LLMClientError
 
@@ -60,13 +61,23 @@ def build_unified_diff(file_path: str, original_code: str, modified_code: str) -
 
 
 def check_syntax(file_path: str, source: str) -> bool:
-    """Verify full-file syntax deterministically (Python AST; permissive True for other langs without parser)."""
+    """Verify full-file syntax deterministically (Python AST + Tree-sitter for JS/TS)."""
     if file_path.endswith(".py"):
         try:
             ast.parse(source, filename=file_path)
             return True
         except SyntaxError:
             return False
+    low = file_path.lower()
+    if low.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")):
+        from app.analyzers.tree_sitter_analyzer import analyze_js_ts_source
+
+        lang = "tsx" if low.endswith(".tsx") else ("typescript" if low.endswith(".ts") else "javascript")
+        try:
+            res = analyze_js_ts_source(source, file_path, lang)
+            return len(res.syntax_errors) == 0
+        except Exception:
+            return True
     return True
 
 
@@ -88,7 +99,7 @@ def apply_patch_to_isolated_copy(
     tmp_dir = Path(tempfile.mkdtemp(prefix="codesentinel_patch_"))
     try:
         isolated_root = tmp_dir / "repo"
-        shutil.copytree(src_root, isolated_root, dirs_exist_ok=False)
+        copy_repo_safely(src_root, isolated_root)
         target = (isolated_root / rel).resolve()
         if not target.is_relative_to(isolated_root.resolve()):
             raise PatchGenerationError("Path traversal blocked while applying isolated patch.")
@@ -128,12 +139,14 @@ class RefactoringAgent:
 
         original_code = target.read_text(encoding="utf-8", errors="ignore")
 
-        # Never auto-patch potentially unsafe dead code unless explicitly using LLM/manual review.
+        # Never auto-patch unsafe or externally referenced dead code.
         if (
             finding.category == FindingCategory.DEAD_CODE.value
-            and finding.removal_safety == RemovalSafety.UNSAFE_TO_REMOVE.value
+            and finding.removal_safety in {RemovalSafety.UNSAFE_TO_REMOVE.value, RemovalSafety.EXTERNALLY_REFERENCED.value}
         ):
-            raise PatchGenerationError("Refusing to auto-remove code classified as UNSAFE_TO_REMOVE.")
+            raise PatchGenerationError(
+                f"Refusing to auto-remove code classified as {finding.removal_safety}."
+            )
 
         det = self._try_deterministic_fix(finding, original_code)
         if det is not None and not custom_instruction:
@@ -277,7 +290,7 @@ def _fix_python_unused_import(original: str, finding: Finding) -> tuple[str, str
 
     # Single-line `from mod import a, b` -> remove only the unused symbol if others remain.
     from_match = re.match(r"^(\s*from\s+\S+\s+import\s+)(.+)$", line)
-    if from_match and sym and "," in from_match.group(2):
+    if from_match and sym and "," in from_match.group(2) and "(" not in from_match.group(2):
         prefix, raw_names = from_match.group(1), from_match.group(2)
         comment_part = ""
         if "#" in raw_names:
@@ -296,6 +309,32 @@ def _fix_python_unused_import(original: str, finding: Finding) -> tuple[str, str
         if removed and kept:
             lines[idx] = f"{prefix}{', '.join(kept)}{comment_part}"
             return _join_lines(lines, original), f"Removed unused symbol '{sym}' from import statement."
+
+    # Single-line `import a, b` -> remove only the unused module if others remain.
+    imp_match = re.match(r"^(\s*import\s+)(.+)$", line)
+    if imp_match and sym and "," in imp_match.group(2):
+        prefix, raw_names = imp_match.group(1), imp_match.group(2)
+        comment_part = ""
+        if "#" in raw_names:
+            raw_names, comment_part = raw_names.split("#", 1)
+            comment_part = "  #" + comment_part
+        kept = []
+        removed = False
+        for part in raw_names.split(","):
+            item = part.strip()
+            bound = item.split(" as ")[-1].strip().split(".")[0]
+            if bound == sym:
+                removed = True
+                continue
+            if item:
+                kept.append(item)
+        if removed and kept:
+            lines[idx] = f"{prefix}{', '.join(kept)}{comment_part}"
+            return _join_lines(lines, original), f"Removed unused import '{sym}' from import statement."
+
+    # Refuse to blindly drop a multi-line parenthesized import statement.
+    if "(" in line and ")" not in line:
+        return None
 
     # Otherwise remove the full import line span.
     return _remove_line_span(
@@ -407,15 +446,35 @@ def _fix_python_redundant_bool_return(original: str, line_start: int, line_end: 
     end_idx = min(line_end, len(lines))
     if start_idx < 0 or start_idx >= len(lines):
         return None
-    m = re.match(r"^(\s*)if\s+(.+):\s*$", lines[start_idx])
-    if not m:
+    block_src = "\n".join(lines[start_idx:end_idx])
+    indent_m = re.match(r"^(\s*)", lines[start_idx])
+    indent = indent_m.group(1) if indent_m else ""
+    try:
+        dedented = "\n".join(ln[len(indent):] if ln.startswith(indent) else ln for ln in block_src.splitlines())
+        mod = ast.parse(dedented)
+    except SyntaxError:
         return None
-    indent, cond = m.group(1), m.group(2).strip()
-    block = "\n".join(lines[start_idx:end_idx])
-    true_first = bool(re.search(r"return\s+True\b", block))
-    else_pos = block.find("else:")
-    true_pos = block.find("return True")
-    expr = f"bool({cond})" if (true_first and true_pos < else_pos) else f"not bool({cond})"
+    if len(mod.body) != 1 or not isinstance(mod.body[0], ast.If):
+        return None
+    if_node = mod.body[0]
+    if (
+        len(if_node.body) != 1
+        or len(if_node.orelse) != 1
+        or not isinstance(if_node.body[0], ast.Return)
+        or not isinstance(if_node.orelse[0], ast.Return)
+        or not isinstance(if_node.body[0].value, ast.Constant)
+        or not isinstance(if_node.orelse[0].value, ast.Constant)
+        or not isinstance(if_node.body[0].value.value, bool)
+        or not isinstance(if_node.orelse[0].value.value, bool)
+    ):
+        return None
+    cond = ast.unparse(if_node.test)
+    if if_node.body[0].value.value is True and if_node.orelse[0].value.value is False:
+        expr = f"bool({cond})"
+    elif if_node.body[0].value.value is False and if_node.orelse[0].value.value is True:
+        expr = f"not bool({cond})"
+    else:
+        return None
     new_lines = [*lines[:start_idx], f"{indent}return {expr}", *lines[end_idx:]]
     return _join_lines(new_lines, original), "Simplified redundant if/else boolean return into a single return statement."
 
@@ -428,11 +487,28 @@ def _fix_python_http_timeout(original: str, line_start: int) -> tuple[str, str] 
     line = lines[idx]
     if "timeout=" in line:
         return None
-    updated, count = re.subn(r"(\b(?:requests|httpx)\.[a-z]+\([^)]*)\)", r"\1, timeout=10)", line, count=1)
-    if count == 0:
+    # Match balanced single-line call end strictly via AST column offsets so nested calls aren't corrupted.
+    try:
+        tree = ast.parse(original)
+    except SyntaxError:
         return None
-    lines[idx] = updated
-    return _join_lines(lines, original), "Added an explicit `timeout=10` argument to prevent indefinite network hangs."
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and node.lineno == line_start
+            and (node.end_lineno or node.lineno) == line_start
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in {"requests", "httpx"}
+            and not any(kw.arg == "timeout" for kw in node.keywords)
+            and node.end_col_offset is not None
+        ):
+            insert_pos = node.end_col_offset - 1
+            if 0 <= insert_pos < len(line) and line[insert_pos] == ")":
+                sep = ", " if (node.args or node.keywords) else ""
+                lines[idx] = f"{line[:insert_pos]}{sep}timeout=10{line[insert_pos:]}"
+                return _join_lines(lines, original), "Added an explicit `timeout=10` argument to prevent indefinite network hangs."
+    return None
 
 
 def _fix_python_yaml_safe_load(original: str, line_start: int) -> tuple[str, str] | None:
@@ -508,11 +584,14 @@ def _fix_python_sql_injection(original: str, line_start: int) -> tuple[str, str]
         if not qm:
             continue
         prefix, quote, body = qm.group(1), qm.group(2), qm.group(3)
-        placeholders = re.findall(r"'\{([A-Za-z_]\w*)\}'|\{([A-Za-z_]\w*)\}", body)
-        if not placeholders:
+        # Only rewrite when all `{...}` expressions are simple identifiers and none are SQL table/column identifiers.
+        all_braces = re.findall(r"\{([^}]+)\}", body)
+        if not all_braces or any(not re.fullmatch(r"[A-Za-z_]\w*", expr.strip()) for expr in all_braces):
             continue
-        params = [a or b for a, b in placeholders]
-        safe_sql = re.sub(r"'\{[A-Za-z_]\w*\}'|\{[A-Za-z_]\w*\}", "?", body)
+        if re.search(r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+['\"]?\{", body, re.IGNORECASE):
+            continue
+        params = [expr.strip() for expr in all_braces]
+        safe_sql = re.sub(r"['\"]\{[A-Za-z_]\w*\}['\"]|\{[A-Za-z_]\w*\}", "?", body)
         lines[q_idx] = f"{prefix}{quote}{safe_sql}{quote}"
         param_tuple = f"({params[0]},)" if len(params) == 1 else f"({', '.join(params)})"
         lines[exec_idx] = f"{indent}{call_expr}({query_var}, {param_tuple})"
@@ -529,6 +608,11 @@ def _fix_js_strict_equality(original: str, line_start: int) -> tuple[str, str] |
     if not (0 <= idx < len(lines)):
         return None
     line = lines[idx]
+    # Refuse regex rewrite when strings/comments/nullish checks are on the same line to avoid corruption.
+    if any(tok in line for tok in ("//", "/*", "*/", "== null", "!= null", "== undefined", "!= undefined")) or re.search(
+        r"""['"`].*(?:==|!=).*['"`]""", line
+    ):
+        return None
     updated = re.sub(r"(?<![=!])==(?!=)", "===", line)
     updated = re.sub(r"(?<![=!])!=(?!=)", "!==", updated)
     if updated == line:

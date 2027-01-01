@@ -105,7 +105,7 @@ CONTEXT_MAP_VERSION = 3
 
 
 class RepositoryContextMap(BaseModel):
-    context_version: int = 1
+    context_version: int = CONTEXT_MAP_VERSION
     repository_name: str
     root_path: str
     total_files: int

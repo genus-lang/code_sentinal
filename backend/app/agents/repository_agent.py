@@ -178,18 +178,19 @@ def _parse_manifest(path: Path, rel_posix: str, kind: str) -> ManifestSummary:
     if kind == "package.json":
         try:
             data = json.loads(text)
-            deps = data.get("dependencies")
-            dev_deps = data.get("devDependencies")
-            peer_deps = data.get("peerDependencies")
-            opt_deps = data.get("optionalDependencies")
-            summary.dependencies = sorted(deps.keys()) if isinstance(deps, dict) else []
-            summary.dev_dependencies = sorted(dev_deps.keys()) if isinstance(dev_deps, dict) else []
-            summary.peer_dependencies = sorted(peer_deps.keys()) if isinstance(peer_deps, dict) else []
-            summary.optional_dependencies = sorted(opt_deps.keys()) if isinstance(opt_deps, dict) else []
-            if data.get("name"):
-                summary.metadata["name"] = str(data["name"])
-            if data.get("version"):
-                summary.metadata["version"] = str(data["version"])
+            if isinstance(data, dict):
+                deps = data.get("dependencies")
+                dev_deps = data.get("devDependencies")
+                peer_deps = data.get("peerDependencies")
+                opt_deps = data.get("optionalDependencies")
+                summary.dependencies = sorted(deps.keys()) if isinstance(deps, dict) else []
+                summary.dev_dependencies = sorted(dev_deps.keys()) if isinstance(dev_deps, dict) else []
+                summary.peer_dependencies = sorted(peer_deps.keys()) if isinstance(peer_deps, dict) else []
+                summary.optional_dependencies = sorted(opt_deps.keys()) if isinstance(opt_deps, dict) else []
+                if data.get("name"):
+                    summary.metadata["name"] = str(data["name"])
+                if data.get("version"):
+                    summary.metadata["version"] = str(data["version"])
         except json.JSONDecodeError:
             pass
     elif kind == "requirements.txt":
@@ -198,24 +199,27 @@ def _parse_manifest(path: Path, rel_posix: str, kind: str) -> ManifestSummary:
             clean = line.split("#", 1)[0].strip()
             if not clean or clean.startswith("-"):
                 continue
-            pkg = re.split(r"[>=<!\[; ]", clean, maxsplit=1)[0].strip()
+            pkg = re.split(r"[>=<!\[; ~@]", clean, maxsplit=1)[0].strip()
             if pkg:
                 deps.append(pkg)
         summary.dependencies = sorted(set(deps))
     elif kind == "pyproject.toml":
         try:
             data = tomllib.loads(text)
-            proj = data.get("project", {})
-            deps = []
-            for spec in proj.get("dependencies", []):
-                pkg = re.split(r"[>=<!\[; ]", str(spec), maxsplit=1)[0].strip()
-                if pkg:
-                    deps.append(pkg)
-            summary.dependencies = sorted(set(deps))
-            if proj.get("name"):
-                summary.metadata["name"] = str(proj["name"])
-            if proj.get("requires-python"):
-                summary.metadata["requires_python"] = str(proj["requires-python"])
+            proj = data.get("project") if isinstance(data, dict) else None
+            if isinstance(proj, dict):
+                deps = []
+                raw_deps = proj.get("dependencies")
+                if isinstance(raw_deps, list):
+                    for spec in raw_deps:
+                        pkg = re.split(r"[>=<!\[; ~@]", str(spec), maxsplit=1)[0].strip()
+                        if pkg:
+                            deps.append(pkg)
+                summary.dependencies = sorted(set(deps))
+                if proj.get("name"):
+                    summary.metadata["name"] = str(proj["name"])
+                if proj.get("requires-python"):
+                    summary.metadata["requires_python"] = str(proj["requires-python"])
         except tomllib.TOMLDecodeError:
             pass
     elif kind == "go.mod":
@@ -226,11 +230,14 @@ def _parse_manifest(path: Path, rel_posix: str, kind: str) -> ManifestSummary:
     elif kind == "Cargo.toml":
         try:
             data = tomllib.loads(text)
-            pkg = data.get("package", {})
-            if pkg.get("name"):
-                summary.metadata["name"] = str(pkg["name"])
-            summary.dependencies = sorted(data.get("dependencies", {}).keys())
-            summary.dev_dependencies = sorted(data.get("dev-dependencies", {}).keys())
+            if isinstance(data, dict):
+                pkg = data.get("package")
+                if isinstance(pkg, dict) and pkg.get("name"):
+                    summary.metadata["name"] = str(pkg["name"])
+                deps_tbl = data.get("dependencies")
+                dev_tbl = data.get("dev-dependencies")
+                summary.dependencies = sorted(deps_tbl.keys()) if isinstance(deps_tbl, dict) else []
+                summary.dev_dependencies = sorted(dev_tbl.keys()) if isinstance(dev_tbl, dict) else []
         except tomllib.TOMLDecodeError:
             pass
     elif kind == "Dockerfile":
@@ -281,7 +288,20 @@ class RepositoryUnderstandingAgent:
                 full_path = Path(dirpath) / filename
                 rel_posix = full_path.relative_to(root).as_posix()
 
-                if is_secret_file(full_path):
+                # Block symlinks and escaping targets before checking secret names or reading content.
+                if full_path.is_symlink():
+                    skipped_files += 1
+                    continue
+                try:
+                    resolved = full_path.resolve()
+                    if not resolved.is_relative_to(root):
+                        skipped_files += 1
+                        continue
+                except OSError:
+                    skipped_files += 1
+                    continue
+
+                if is_secret_file(full_path) or is_secret_file(resolved):
                     skipped_secret_files.append(rel_posix)
                     continue
 

@@ -20,7 +20,7 @@ from app.agents.orchestrator import deduplicate_and_rank
 from app.agents.repository_agent import RepositoryUnderstandingAgent
 from app.agents.security_agent import SecurityReviewAgent
 from app.core.config import Settings, get_settings
-from app.github.client import GitHubClient
+from app.github.client import GitHubAPIError, GitHubClient
 from app.schemas.finding import FindingSchema
 from app.schemas.github import PRInlineComment, PullRequestReviewResponse
 
@@ -54,10 +54,10 @@ def parse_added_lines_from_patch(patch_text: str | None) -> set[int]:
             continue
         if not in_hunk:
             continue
-        if raw.startswith("+") and not raw.startswith("+++"):
+        if raw.startswith("+"):
             added.add(right_line)
             right_line += 1
-        elif (raw.startswith("-") and not raw.startswith("---")) or raw.startswith("\\"):
+        elif raw.startswith(("-", "\\")):
             continue
         else:
             right_line += 1
@@ -97,9 +97,12 @@ class PullRequestReviewer:
     ) -> PullRequestReviewResponse:
         pr = self.github.get_pull_request(owner, repo, pull_number)
         head_sha = str(((pr.get("head") or {}).get("sha")) or "")
+        if not head_sha:
+            raise GitHubAPIError(f"Could not determine head commit SHA for PR #{pull_number}.")
         pr_files = self.github.list_pull_request_files(owner, repo, pull_number)
 
         added_lines_by_file: dict[str, set[int]] = {}
+        skipped_files: list[str] = []
         tmp_dir = Path(tempfile.mkdtemp(prefix="codesentinel_pr_"))
         try:
             files_reviewed = 0
@@ -113,7 +116,11 @@ class PullRequestReviewer:
                 added = parse_added_lines_from_patch(entry.get("patch"))
                 if not added:
                     continue
-                content = self.github.get_file_content(owner, repo, filename, head_sha)
+                try:
+                    content = self.github.get_file_content(owner, repo, filename, head_sha)
+                except GitHubAPIError:
+                    skipped_files.append(filename)
+                    continue
                 target = (tmp_dir / filename).resolve()
                 if not target.is_relative_to(tmp_dir.resolve()):
                     continue
@@ -170,6 +177,8 @@ class PullRequestReviewer:
                     f"CodeSentinel AI reviewed {files_reviewed} changed file(s) and flagged "
                     f"{len(diff_findings)} issue(s) on modified lines (posting {len(comments)} inline comment(s))."
                 )
+            if skipped_files:
+                summary += f" Skipped {len(skipped_files)} unreadable file(s)."
 
             posted = False
             review_url: str | None = None

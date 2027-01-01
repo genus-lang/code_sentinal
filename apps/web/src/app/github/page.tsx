@@ -88,6 +88,7 @@ function GitHubInner() {
           (a, b) =>
             new Date(b.job.started_at ?? 0).getTime() - new Date(a.job.started_at ?? 0).getTime(),
         );
+        if (!mounted) return;
         setAnalyses(list);
         const qId = searchParams.get("analysisId");
         if (qId) setSelectedAnalysisId(qId);
@@ -104,26 +105,37 @@ function GitHubInner() {
   React.useEffect(() => {
     if (!selectedAnalysisId) return;
     let mounted = true;
+    // Always clear previous analysis preview/created PR banners when switching analyses.
+    setPreviewResult(null);
+    setCreatedResult(null);
     const selectedMeta = analyses.find((a) => a.job.id === selectedAnalysisId);
     if (selectedMeta) {
       setBaseBranch(selectedMeta.repo.default_branch);
-      const url = selectedMeta.repo.repository_url;
-      if (url) {
+      const url = selectedMeta.repo.repository_url?.trim() ?? "";
+      let parsedOwner = "";
+      let parsedRepo = "";
+      const sshMatch = url.match(/^git@github\.com:([^/]+)\/(.+?)(?:\.git)?\/?$/i);
+      if (sshMatch) {
+        parsedOwner = sshMatch[1];
+        parsedRepo = sshMatch[2];
+      } else if (url) {
         try {
           const parsed = new URL(url);
           if (parsed.hostname.toLowerCase() === "github.com") {
             const parts = parsed.pathname.split("/").filter(Boolean);
             if (parts.length >= 2) {
-              setOwner(parts[0]);
-              setRepoName(parts[1].replace(/\.git$/i, ""));
-              setRevOwner(parts[0]);
-              setRevRepo(parts[1].replace(/\.git$/i, ""));
+              parsedOwner = parts[0];
+              parsedRepo = parts[1].replace(/\.git$/i, "");
             }
           }
         } catch {
           // ignore non-URL values
         }
       }
+      setOwner(parsedOwner);
+      setRepoName(parsedRepo);
+      setRevOwner(parsedOwner);
+      setRevRepo(parsedRepo);
     }
     api
       .listPatches(selectedAnalysisId, "APPROVED")
@@ -196,14 +208,23 @@ function GitHubInner() {
 
   const handleReviewPr = async (e: React.FormEvent) => {
     e.preventDefault();
+    const prNum = Number(revNumber);
+    if (!Number.isInteger(prNum) || prNum < 1) {
+      toast({
+        tone: "error",
+        title: "Invalid PR number",
+        description: "Enter a whole number >= 1.",
+      });
+      return;
+    }
     setReviewingPr(true);
     setReviewResult(null);
     try {
       const res = await api.reviewPullRequest({
         owner: revOwner.trim(),
         repo: revRepo.trim(),
-        pull_number: Number(revNumber) || 1,
-        post_comments: postComments,
+        pull_number: prNum,
+        post_comments: postComments && Boolean(ghStatus?.token_configured),
       });
       setReviewResult(res);
       toast({ tone: "success", title: "PR review completed", description: res.summary });
@@ -397,7 +418,17 @@ function GitHubInner() {
             </Button>
             <Button
               disabled={approvedPatches.length === 0 || !ghStatus?.token_configured}
-              onClick={() => setConfirmOpen(true)}
+              onClick={() => {
+                if (!owner.trim() || !repoName.trim()) {
+                  toast({
+                    tone: "error",
+                    title: "Repository details required",
+                    description: "Enter GitHub owner and repository name before creating a PR.",
+                  });
+                  return;
+                }
+                setConfirmOpen(true);
+              }}
             >
               <GitPullRequest className="h-3.5 w-3.5" />
               Create Pull Request
@@ -430,7 +461,7 @@ function GitHubInner() {
             <a
               href={createdResult.pull_request_url}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-fg hover:underline"
             >
               Open on GitHub <ExternalLink className="h-3.5 w-3.5" />

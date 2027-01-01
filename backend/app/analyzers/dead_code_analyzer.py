@@ -53,6 +53,8 @@ def _resolve_vulture_cmd() -> list[str] | None:
             [sys.executable, "-m", "vulture", "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -65,7 +67,15 @@ def _resolve_vulture_cmd() -> list[str] | None:
 
 def _get_version(cmd: list[str]) -> str | None:
     try:
-        proc = subprocess.run([*cmd, "--version"], capture_output=True, text=True, timeout=10, check=False)
+        proc = subprocess.run(
+            [*cmd, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
         if proc.returncode == 0:
             return (proc.stdout or proc.stderr).strip().splitlines()[0][:80]
     except (OSError, subprocess.TimeoutExpired):
@@ -92,7 +102,15 @@ def run_vulture(repo_root: Path, min_confidence: int = 80) -> tuple[list[Finding
         str(repo_root),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [], ToolExecutionStatus(
             tool="vulture",
@@ -257,13 +275,21 @@ def find_dead_conditions(tree: ast.AST) -> list[tuple[int, int, str]]:
     for node in ast.walk(tree):
         if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
             if not bool(node.test.value):
-                results.append((node.lineno, node.end_lineno or node.lineno, f"Condition 'if {node.test.value!r}:' is never true"))
+                # Only span the dead `if` body so live `elif`/`else` branches are never deleted.
+                dead_end = node.body[-1].end_lineno or node.body[-1].lineno if node.body else node.lineno
+                suffix = " (has elif/else — review manually)" if node.orelse else ""
+                results.append((node.lineno, dead_end, f"Condition 'if {node.test.value!r}:' is never true{suffix}"))
             elif node.orelse:
-                else_start = node.orelse[0].lineno
-                else_end = node.orelse[-1].end_lineno or else_start
+                # Include `else:` header line (one line above first orelse stmt when not `elif`).
+                first_or = node.orelse[0]
+                is_elif = isinstance(first_or, ast.If)
+                else_start = first_or.lineno if is_elif else max(node.lineno + 1, first_or.lineno - 1)
+                else_end = node.orelse[-1].end_lineno or first_or.lineno
                 results.append((else_start, else_end, f"Else branch of 'if {node.test.value!r}:' is unreachable"))
         elif isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and not bool(node.test.value):
-            results.append((node.lineno, node.end_lineno or node.lineno, f"Loop 'while {node.test.value!r}:' never executes"))
+            dead_end = node.body[-1].end_lineno or node.body[-1].lineno if node.body else node.lineno
+            suffix = " (has else — review manually)" if node.orelse else ""
+            results.append((node.lineno, dead_end, f"Loop 'while {node.test.value!r}:' never executes{suffix}"))
     return results
 
 
@@ -303,9 +329,6 @@ def build_python_reference_index(file_trees: dict[str, ast.Module]) -> tuple[dic
                 file_refs.add(node.id)
             elif isinstance(node, ast.Attribute):
                 file_refs.add(node.attr)
-            elif isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    file_refs.add(alias.name)
             elif (
                 isinstance(node, ast.Constant)
                 and isinstance(node.value, str)

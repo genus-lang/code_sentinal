@@ -28,7 +28,7 @@ class BatchGenerateFixesRequest(BaseModel):
 
 
 class UpdatePatchRequest(BaseModel):
-    modified_code: str = Field(min_length=1)
+    modified_code: str = Field(min_length=1, max_length=2_000_000)
 
 
 class PatchDecisionRequest(BaseModel):

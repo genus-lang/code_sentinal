@@ -13,6 +13,7 @@ interface DialogProps {
   children: React.ReactNode;
   footer?: React.ReactNode;
   maxWidthClass?: string;
+  disableClose?: boolean;
 }
 
 export function Dialog({
@@ -23,15 +24,23 @@ export function Dialog({
   children,
   footer,
   maxWidthClass = "max-w-lg",
+  disableClose = false,
 }: DialogProps) {
+  const titleId = React.useId();
+
   React.useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !disableClose) onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, onClose, disableClose]);
 
   return (
     <AnimatePresence>
@@ -40,7 +49,7 @@ export function Dialog({
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="dialog-title"
+          aria-labelledby={titleId}
         >
           <motion.div
             initial={{ opacity: 0 }}
@@ -48,7 +57,9 @@ export function Dialog({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.15 }}
             className="absolute inset-0 bg-black/60 backdrop-blur-[2px]"
-            onClick={onClose}
+            onClick={() => {
+              if (!disableClose) onClose();
+            }}
           />
           <motion.div
             initial={{ opacity: 0, scale: 0.97, y: 6 }}
@@ -62,7 +73,7 @@ export function Dialog({
           >
             <div className="flex items-start justify-between border-b border-border px-5 py-4">
               <div>
-                <h2 id="dialog-title" className="text-[15px] font-semibold text-fg">
+                <h2 id={titleId} className="text-[15px] font-semibold text-fg">
                   {title}
                 </h2>
                 {description && (
@@ -71,9 +82,10 @@ export function Dialog({
               </div>
               <button
                 type="button"
+                disabled={disableClose}
                 onClick={onClose}
                 aria-label="Close dialog"
-                className="rounded-md p-1 text-fg-muted hover:bg-surface-2 hover:text-fg transition-colors cursor-pointer"
+                className="rounded-md p-1 text-fg-muted hover:bg-surface-2 hover:text-fg transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
               >
                 <X className="h-4 w-4" />
               </button>

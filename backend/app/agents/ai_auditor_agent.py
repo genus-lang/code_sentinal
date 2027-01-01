@@ -583,6 +583,8 @@ class AICodeQualityAuditor:
         for imp in pf.imports:
             if imp.is_relative or not imp.module or not imp.names or "*" in imp.names:
                 continue
+            if imp.module.split(".")[0] in sys.stdlib_module_names:
+                continue
             target_path = py_module_to_path.get(imp.module)
             if not target_path or target_path == pf.path:
                 continue
@@ -1161,11 +1163,12 @@ def _is_grounded_llm_security_false_positive(
         if var_name in env_vars:
             return True
 
-    # Direct inline `process.env.X` / `os.getenv(...)` in the flagged window without a hardcoded literal claim.
-    return bool(
-        ("process.env." in window_text or "os.getenv(" in window_text or "os.environ" in window_text)
-        and "hardcod" in combined_l
+    # Direct inline `process.env.X` / `os.getenv(...)` without a fallback string literal.
+    has_env_lookup = "process.env." in window_text or "os.getenv(" in window_text or "os.environ" in window_text
+    has_fallback_literal = bool(
+        re.search(r"""(?:process\.env\.\w+\s*\|\|\s*|os\.getenv\([^,]+,\s*)['"][^'"]{4,}['"]""", window_text)
     )
+    return bool(has_env_lookup and not has_fallback_literal and "hardcod" in combined_l)
 
 
 _TRUNCATION_CLAIM_RE = re.compile(
@@ -1229,12 +1232,12 @@ def _validate_llm_findings(
         if was_truncated and _TRUNCATION_CLAIM_RE.search(f"{title} {description}"):
             continue
 
+        span_text = "\n".join(source_lines[line_start - 1 : min(line_end, len(source_lines))])
         if (
             category == FindingCategory.SECURITY
             and _HOST_BIND_CLAIM_RE.search(f"{title} {description}")
-            and line_start <= len(source_lines)
-            and ".run(" in source_lines[line_start - 1]
-            and "host=" not in source_lines[line_start - 1]
+            and ".run(" in span_text
+            and "host=" not in span_text
         ):
             continue
 

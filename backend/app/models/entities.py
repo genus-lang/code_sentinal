@@ -47,7 +47,7 @@ class Repository(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     repository_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    repository_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    repository_url: Mapped[str | None] = mapped_column(String(600), nullable=True)
     source_type: Mapped[str] = mapped_column(String(32), nullable=False, default="zip")  # zip | file | github
     local_path: Mapped[str] = mapped_column(String(500), nullable=False)
     default_branch: Mapped[str] = mapped_column(String(100), nullable=False, default="main")

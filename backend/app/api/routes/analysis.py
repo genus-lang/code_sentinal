@@ -7,7 +7,7 @@ from pathlib import Path
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agents.ai_auditor_agent import AICodeQualityAuditor
@@ -123,10 +123,16 @@ def _build_detail_response(
 @router.get("/reliability/summary", response_model=ReliabilitySummaryResponse)
 def get_reliability_summary(db: Session = Depends(get_db)) -> ReliabilitySummaryResponse:
     """Compute honest reliability & accuracy metrics from persisted runs and saved benchmark reports."""
-    repos = db.scalars(select(Repository)).all()
+    total_repos = int(db.scalar(select(func.count(Repository.id))) or 0)
     jobs = list(db.scalars(select(AnalysisJob)).all())
-    findings = list(db.scalars(select(Finding)).all())
-    patches = list(db.scalars(select(Patch)).all())
+    tier_rows = db.execute(
+        select(Finding.verification_tier, Finding.status, func.count(Finding.id)).group_by(
+            Finding.verification_tier, Finding.status
+        )
+    ).all()
+    patch_rows = db.execute(
+        select(Patch.validation_status, func.count(Patch.id)).group_by(Patch.validation_status)
+    ).all()
 
     durations = [j.duration_ms for j in jobs if j.duration_ms is not None]
     total_cache_hits = sum(
@@ -137,10 +143,13 @@ def get_reliability_summary(db: Session = Depends(get_db)) -> ReliabilitySummary
 
     tiers: dict[str, int] = {}
     feedback_counts: dict[str, int] = {}
-    for f in findings:
-        tier = f.verification_tier or "LIKELY"
-        tiers[tier] = tiers.get(tier, 0) + 1
-        feedback_counts[f.status] = feedback_counts.get(f.status, 0) + 1
+    total_findings = 0
+    for tier_val, st_val, cnt in tier_rows:
+        n = int(cnt or 0)
+        total_findings += n
+        tier = tier_val or "LIKELY"
+        tiers[tier] = tiers.get(tier, 0) + n
+        feedback_counts[st_val] = feedback_counts.get(st_val, 0) + n
 
     agent_status_counts: dict[str, dict[str, int]] = {}
     for j in jobs:
@@ -150,8 +159,16 @@ def get_reliability_summary(db: Session = Depends(get_db)) -> ReliabilitySummary
             bucket = agent_status_counts.setdefault(name, {})
             bucket[st] = bucket.get(st, 0) + 1
 
-    patches_validated = sum(1 for p in patches if p.validation_status in {"PASSED", "FAILED", "PARTIAL"})
-    patches_passed = sum(1 for p in patches if p.validation_status == "PASSED")
+    patches_total = 0
+    patches_validated = 0
+    patches_passed = 0
+    for vst, cnt in patch_rows:
+        n = int(cnt or 0)
+        patches_total += n
+        if vst in {"PASSED", "FAILED", "PARTIAL"}:
+            patches_validated += n
+        if vst == "PASSED":
+            patches_passed += n
     patch_pass_rate = round(patches_passed / patches_validated, 4) if patches_validated > 0 else None
 
     bench_precision = None
@@ -170,18 +187,18 @@ def get_reliability_summary(db: Session = Depends(get_db)) -> ReliabilitySummary
             pass
 
     return ReliabilitySummaryResponse(
-        total_repositories=len(repos),
+        total_repositories=total_repos,
         total_analyses=len(jobs),
         completed_analyses=sum(1 for j in jobs if j.status == "COMPLETED"),
         partial_analyses=sum(1 for j in jobs if j.status == "PARTIAL"),
         failed_analyses=sum(1 for j in jobs if j.status == "FAILED"),
         avg_duration_ms=round(sum(durations) / len(durations), 2) if durations else None,
         total_cache_hits=total_cache_hits,
-        total_findings=len(findings),
+        total_findings=total_findings,
         verification_tiers=tiers,
         agent_status_counts=agent_status_counts,
         feedback_counts=feedback_counts,
-        patches_total=len(patches),
+        patches_total=patches_total,
         patches_validated=patches_validated,
         patches_passed=patches_passed,
         patch_pass_rate=patch_pass_rate,
@@ -252,9 +269,12 @@ def start_analysis(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).exception("Analysis failed for repository %s", repo.id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Analysis failed: {exc}",
+            detail="Analysis failed due to an internal server error.",
         ) from exc
 
     return _build_detail_response(

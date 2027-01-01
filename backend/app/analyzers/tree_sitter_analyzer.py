@@ -7,6 +7,7 @@ and extract imports, functions, classes, exports, calls, Express routes, and syn
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass, field
 
 from app.schemas.repository import (
@@ -18,7 +19,7 @@ from app.schemas.repository import (
 )
 
 try:
-    from tree_sitter import Language, Node, Parser
+    from tree_sitter import Language, Parser
     import tree_sitter_javascript as ts_js
     import tree_sitter_typescript as ts_ts
 
@@ -26,7 +27,6 @@ try:
 except Exception:  # pragma: no cover - optional runtime dependency fallback
     _TREE_SITTER_AVAILABLE = False
     Language = None  # type: ignore[assignment]
-    Node = None  # type: ignore[assignment]
     Parser = None  # type: ignore[assignment]
 
 
@@ -43,25 +43,31 @@ class TreeSitterParseResult:
     syntax_errors: list[SyntaxIssue] = field(default_factory=list)
 
 
-_PARSER_CACHE: dict[str, object] = {}
+_LANGUAGE_CACHE: dict[str, object] = {}
+_THREAD_PARSERS = threading.local()
 
 
 def _get_parser(language: str):
     if not _TREE_SITTER_AVAILABLE:
         return None
-    if language in _PARSER_CACHE:
-        return _PARSER_CACHE[language]
+    cache: dict[str, object] = getattr(_THREAD_PARSERS, "parsers", None) or {}
+    if language in cache:
+        return cache[language]
     try:
-        if language == "javascript":
-            lang = Language(ts_js.language())
-        elif language == "typescript":
-            lang = Language(ts_ts.language_typescript())
-        elif language == "tsx":
-            lang = Language(ts_ts.language_tsx())
-        else:
-            return None
+        lang = _LANGUAGE_CACHE.get(language)
+        if lang is None:
+            if language == "javascript":
+                lang = Language(ts_js.language())
+            elif language == "typescript":
+                lang = Language(ts_ts.language_typescript())
+            elif language == "tsx":
+                lang = Language(ts_ts.language_tsx())
+            else:
+                return None
+            _LANGUAGE_CACHE[language] = lang
         parser = Parser(lang)
-        _PARSER_CACHE[language] = parser
+        cache[language] = parser
+        _THREAD_PARSERS.parsers = cache
         return parser
     except Exception:
         return None

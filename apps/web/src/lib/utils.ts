@@ -4,9 +4,26 @@ export function cn(...classes: Array<string | false | null | undefined>): string
   return classes.filter(Boolean).join(" ");
 }
 
+export function normalizeIsoUtc(iso: string): string {
+  const s = iso.trim();
+  if (!s) return s;
+  if (/[zZ]$|[+\-]\d{2}:\d{2}$/.test(s)) return s;
+  return `${s.replace(" ", "T")}Z`;
+}
+
+export function safeHttpsUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return "Never";
-  const date = new Date(iso);
+  const date = new Date(normalizeIsoUtc(iso));
   if (Number.isNaN(date.getTime())) return "—";
   const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
   if (diffSec < 60) return "Just now";

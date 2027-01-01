@@ -49,8 +49,8 @@ export function RepositoryTable({ rows }: { rows: RepoHealthRow[] }) {
       } else if (sortKey === "score") {
         cmp = (a.latestAnalysis?.overall_score ?? -1) - (b.latestAnalysis?.overall_score ?? -1);
       } else {
-        const tA = new Date(a.latestAnalysis?.completed_at ?? a.repository.created_at).getTime();
-        const tB = new Date(b.latestAnalysis?.completed_at ?? b.repository.created_at).getTime();
+        const tA = new Date(a.latestAnalysis?.completed_at ?? a.latestAnalysis?.started_at ?? a.repository.created_at).getTime() || 0;
+        const tB = new Date(b.latestAnalysis?.completed_at ?? b.latestAnalysis?.started_at ?? b.repository.created_at).getTime() || 0;
         cmp = tA - tB;
       }
       return sortAsc ? cmp : -cmp;
@@ -148,7 +148,7 @@ export function RepositoryTable({ rows }: { rows: RepoHealthRow[] }) {
             ) : (
               pageRows.map(({ repository, latestAnalysis }) => {
                 const secIssues = latestAnalysis?.metrics?.security_issues ?? 0;
-                const criticalCount = latestAnalysis?.severity_counts?.CRITICAL ?? 0;
+                const criticalCount = latestAnalysis?.security_summary?.critical_count ?? 0;
                 const totalIssues = latestAnalysis?.metrics?.total_findings;
                 const score = latestAnalysis?.overall_score;
 

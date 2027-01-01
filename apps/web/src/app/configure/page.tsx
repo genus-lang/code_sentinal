@@ -168,21 +168,29 @@ function ConfigureAnalysisInner() {
       const analysis = await api.startAnalysis(selectedRepoId, config);
 
       if (fixPolicy === "suggest" || fixPolicy === "suggest_and_validate") {
-        setProgressLabel("Generating deterministic candidate patches...");
-        const batch = await api.batchGenerateFixes(analysis.id, {
-          use_llm: false,
-          max_patches: 15,
-        });
+        try {
+          setProgressLabel("Generating deterministic candidate patches...");
+          const batch = await api.batchGenerateFixes(analysis.id, {
+            use_llm: false,
+            max_patches: 15,
+          });
 
-        if (fixPolicy === "suggest_and_validate" && batch.patches.length > 0) {
-          setProgressLabel("Validating candidate patches in isolated environment...");
-          for (const patch of batch.patches.slice(0, 5)) {
-            try {
-              await api.validatePatch(patch.id);
-            } catch {
-              // continue validating remaining patches
+          if (fixPolicy === "suggest_and_validate" && batch.patches.length > 0) {
+            setProgressLabel("Validating up to 5 candidate patches in isolated environment...");
+            for (const patch of batch.patches.slice(0, 5)) {
+              try {
+                await api.validatePatch(patch.id);
+              } catch {
+                // continue validating remaining patches
+              }
             }
           }
+        } catch (patchErr) {
+          toast({
+            tone: "info",
+            title: "Analysis saved, auto-fix step skipped",
+            description: patchErr instanceof ApiError ? patchErr.message : "Could not generate candidate patches.",
+          });
         }
       }
 

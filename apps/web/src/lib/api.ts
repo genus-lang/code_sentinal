@@ -50,6 +50,26 @@ export class ApiError extends Error {
   }
 }
 
+function formatApiDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    const msgs = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object" && "msg" in item) {
+          const obj = item as { loc?: unknown[]; msg?: unknown };
+          const loc = Array.isArray(obj.loc) ? obj.loc.slice(1).join(".") : "";
+          const msg = String(obj.msg ?? "").trim();
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join("; ");
+  }
+  return fallback;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -63,8 +83,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     try {
-      const data = (await res.json()) as { detail?: string };
-      if (data.detail) message = data.detail;
+      const data = (await res.json()) as { detail?: unknown };
+      message = formatApiDetail(data.detail, message);
     } catch {
       // keep default status error message
     }
@@ -81,9 +101,19 @@ export function uploadWithProgress<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError("Upload cancelled.", 0));
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     const formData = new FormData();
     formData.append("file", file);
+
+    const onAbort = () => xhr.abort();
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
 
     xhr.open("POST", `${API_BASE}${path}`);
 
@@ -94,6 +124,7 @@ export function uploadWithProgress<T>(
     };
 
     xhr.onload = () => {
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText) as T);
@@ -103,8 +134,8 @@ export function uploadWithProgress<T>(
       } else {
         let msg = `Upload failed (${xhr.status})`;
         try {
-          const err = JSON.parse(xhr.responseText) as { detail?: string };
-          if (err.detail) msg = err.detail;
+          const err = JSON.parse(xhr.responseText) as { detail?: unknown };
+          msg = formatApiDetail(err.detail, msg);
         } catch {
           // ignore parse error
         }
@@ -112,11 +143,17 @@ export function uploadWithProgress<T>(
       }
     };
 
-    xhr.onerror = () => reject(new ApiError("Network error during upload.", 0));
-    xhr.onabort = () => reject(new ApiError("Upload cancelled.", 0));
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError("Network error during upload.", 0));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new ApiError("Upload cancelled.", 0));
+    };
 
     if (signal) {
-      signal.addEventListener("abort", () => xhr.abort(), { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
     }
 
     xhr.send(formData);
@@ -129,14 +166,14 @@ export const api = {
   getLanguageCapabilities: () => request<LanguageCapability[]>("/api/health/languages"),
   getReliabilitySummary: () => request<ReliabilitySummaryResponse>("/api/analysis/reliability/summary"),
   updateFindingFeedback: (findingId: string, payload: FindingFeedbackRequest) =>
-    request<Finding>(`/api/analysis/findings/${findingId}/feedback`, {
+    request<Finding>(`/api/analysis/findings/${encodeURIComponent(findingId)}/feedback`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
 
   // Repositories
   listRepositories: () => request<Repository[]>("/api/repositories"),
-  getRepository: (id: string) => request<RepositoryDetail>(`/api/repositories/${id}`),
+  getRepository: (id: string) => request<RepositoryDetail>(`/api/repositories/${encodeURIComponent(id)}`),
   connectRepository: (payload: {
     repository_url: string;
     branch?: string;
@@ -251,7 +288,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteLLMKey: (provider: "gemini" | "groq") =>
-    request<LLMStatusResponse>(`/api/llm/keys/${provider}`, {
+    request<LLMStatusResponse>(`/api/llm/keys/${encodeURIComponent(provider)}`, {
       method: "DELETE",
     }),
 

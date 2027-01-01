@@ -65,7 +65,7 @@ body {
   color: var(--cs-fg);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 /* Subtle custom scrollbars for code diffs & tables */

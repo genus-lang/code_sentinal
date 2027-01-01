@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -26,7 +27,7 @@ from app.analyzers.security_analyzer import run_bandit
 from app.analyzers.static_analyzer import run_ruff
 from app.core.config import Settings, get_settings
 from app.models.entities import Finding, Patch
-from app.sandbox.docker_runner import DockerSandboxRunner
+from app.sandbox.docker_runner import DockerSandboxRunner, copy_repo_safely
 from app.schemas.finding import ValidationStatus
 from app.schemas.validation import ValidatePatchRequest, ValidationCheckComparison
 
@@ -86,8 +87,8 @@ class ValidationAgent:
         try:
             orig_dir = tmp_base / "original"
             mod_dir = tmp_base / "modified"
-            shutil.copytree(src_root, orig_dir)
-            shutil.copytree(src_root, mod_dir)
+            copy_repo_safely(src_root, orig_dir)
+            copy_repo_safely(src_root, mod_dir)
 
             target_rel = Path(finding.file_path)
             if target_rel.is_absolute() or ".." in target_rel.parts:
@@ -285,7 +286,7 @@ class ValidationAgent:
                                     error_message=None if m_st == "PASS" else item.get("detail"),
                                 )
                             )
-                            if m_st != "PASS" and tests_passed is not False:
+                            if m_st != "PASS" and (regressed or (o_st not in {"ERROR", "UNKNOWN"})) and tests_passed is not False:
                                 tests_passed = False
 
             regressions = sum(1 for c in comparisons if c.regressed)
@@ -344,7 +345,13 @@ def _compare_bool(
 
 
 def _has_python_tests(root: Path) -> bool:
-    return any(any(root.rglob(pattern)) for pattern in ("test_*.py", "*_test.py"))
+    from app.core.security import should_ignore_dir
+
+    for _cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not should_ignore_dir(d)]
+        if any((f.startswith("test_") and f.endswith(".py")) or f.endswith("_test.py") for f in files):
+            return True
+    return False
 
 
 def _summarize_pytest_output(stdout: str, stderr: str) -> str:

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import hmac
+import os
 import secrets
 import time
 from pathlib import Path
@@ -31,10 +31,19 @@ def _load_or_create_master_secret() -> bytes:
             return data
 
     generated = secrets.token_urlsafe(48).encode("utf-8")
-    key_file.write_bytes(generated)
-    with contextlib.suppress(OSError):
-        key_file.chmod(0o600)
-    return generated
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(key_file), flags, 0o600)
+        try:
+            os.write(fd, generated)
+        finally:
+            os.close(fd)
+        return generated
+    except FileExistsError:
+        existing = key_file.read_bytes().strip()
+        if existing:
+            return existing
+        return generated
 
 
 def _load_legacy_key_file_secret() -> bytes | None:
@@ -90,10 +99,14 @@ def verify_oauth_state(state: str | None) -> bool:
     if len(parts) != 3:
         return False
     nonce, ts_str, provided_sig = parts
-    if not nonce or not ts_str.isdigit():
+    if not nonce or not ts_str.isascii() or not ts_str.isdigit():
         return False
-    ts = int(ts_str)
-    if abs(int(time.time()) - ts) > _OAUTH_STATE_TTL_SECONDS:
+    try:
+        ts = int(ts_str)
+    except ValueError:
+        return False
+    now = int(time.time())
+    if ts > now + 60 or now - ts > _OAUTH_STATE_TTL_SECONDS:
         return False
     payload = f"{nonce}.{ts_str}"
     expected_sig = hmac.new(_load_or_create_master_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()

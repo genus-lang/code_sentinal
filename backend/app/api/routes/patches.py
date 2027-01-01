@@ -233,6 +233,8 @@ def update_patch_manually(
     patch.validation_status = ValidationStatus.NOT_TESTED.value
     patch.status = PatchStatus.PENDING_REVIEW.value
     patch.updated_at = datetime.now(timezone.utc)
+    if finding.status == "APPROVED_FIX":
+        finding.status = "OPEN"
     db.commit()
     db.refresh(patch)
     return _to_patch_response(patch, finding)
@@ -368,6 +370,12 @@ def validate_patch(
 
     patch.validation_status = outcome.validation_status.value
     patch.syntax_check_passed = outcome.syntax_check_passed
+    if outcome.validation_status == ValidationStatus.FAILED:
+        patch.approved_by_user = False
+        if patch.status == PatchStatus.APPROVED.value:
+            patch.status = PatchStatus.PENDING_REVIEW.value
+        if finding.status == "APPROVED_FIX":
+            finding.status = "OPEN"
     patch.updated_at = datetime.now(timezone.utc)
     finding.validation_status = outcome.validation_status.value
     db.commit()

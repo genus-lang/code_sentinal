@@ -52,7 +52,13 @@ def get_latest_report() -> BenchmarkEvaluationReport:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No benchmark report has been generated yet. Call POST /api/evaluation/run first.",
         )
-    return BenchmarkEvaluationReport.model_validate(json.loads(report_path.read_text(encoding="utf-8")))
+    try:
+        return BenchmarkEvaluationReport.model_validate(json.loads(report_path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Saved benchmark report is unreadable or corrupted.",
+        ) from exc
 
 
 @router.post("/mutation-test/{repository_id}", response_model=MutationTestReport)

@@ -277,7 +277,7 @@ class SecurityReviewAgent:
 
             if (
                 xss_re.search(line)
-                and not _is_safe_static_dom_write(line, idx - 1, lines, static_string_maps)
+                and not _is_safe_static_dom_write(line, idx - 1, lines, static_string_maps, source)
                 and not _is_shadcn_chart_style_tag(source, lines, idx - 1)
             ):
                 findings.append(
@@ -518,36 +518,54 @@ class _PythonSecurityVisitor(ast.NodeVisitor):
             )
         )
 
-    def visit_Assign(self, node: ast.Assign) -> None:
+    def _track_assignment(self, target_names: list[str], value_node: ast.AST | None, lineno: int) -> None:
+        if value_node is None or not target_names:
+            return
         # Track tainted SQL strings built via f-string, %, .format(), or concatenation.
-        if _is_dynamic_sql_expr(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self._unsafe_sql_vars[target.id] = node.lineno
+        if _is_dynamic_sql_expr(value_node):
+            for name in target_names:
+                self._unsafe_sql_vars[name] = lineno
 
-        val_src = ast.unparse(node.value) if node.value is not None else ""
+        val_src = ast.unparse(value_node)
         val_low = val_src.lower()
-        is_sanitized = any(
-            g in val_low for g in ("secure_filename", "os.path.basename", "basename(", "uuid.uuid4", "uuid4(")
+        # Only consider filename sanitized when it's explicitly wrapped by secure_filename()/basename()
+        # OR replaced solely by a generated UUID with no raw `.filename` / tainted var concatenated.
+        is_wrapped_safe = (
+            isinstance(value_node, ast.Call)
+            and any(g in ast.unparse(value_node.func).lower() for g in ("secure_filename", "basename"))
         )
-        if not is_sanitized and (".filename" in val_low or "request.files" in val_low):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self._tainted_filename_vars.add(target.id)
-        elif is_sanitized:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self._tainted_filename_vars.discard(target.id)
-                    self._unsafe_upload_paths.pop(target.id, None)
+        is_pure_uuid = ("uuid.uuid4" in val_low or "uuid4(" in val_low) and ".filename" not in val_low and not any(
+            isinstance(sub, ast.Name) and sub.id in self._tainted_filename_vars for sub in ast.walk(value_node)
+        )
+        is_sanitized = is_wrapped_safe or is_pure_uuid
 
-        if not is_sanitized and ("os.path.join" in val_low or isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.Div)):
+        if not is_sanitized and (".filename" in val_low or "request.files" in val_low):
+            for name in target_names:
+                self._tainted_filename_vars.add(name)
+        elif is_sanitized:
+            for name in target_names:
+                self._tainted_filename_vars.discard(name)
+                self._unsafe_upload_paths.pop(name, None)
+
+        if not is_sanitized and (
+            "os.path.join" in val_low
+            or (isinstance(value_node, ast.BinOp) and isinstance(value_node.op, ast.Div))
+        ):
             uses_tainted = ".filename" in val_low or any(
-                isinstance(sub, ast.Name) and sub.id in self._tainted_filename_vars for sub in ast.walk(node.value)
+                isinstance(sub, ast.Name) and sub.id in self._tainted_filename_vars for sub in ast.walk(value_node)
             )
             if uses_tainted:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        self._unsafe_upload_paths[target.id] = node.lineno
+                for name in target_names:
+                    self._unsafe_upload_paths[name] = lineno
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        self._track_assignment(names, node.value, node.lineno)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if isinstance(node.target, ast.Name) and node.value is not None:
+            self._track_assignment([node.target.id], node.value, node.lineno)
         self.generic_visit(node)
 
     def _visit_func_scoped(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -643,16 +661,28 @@ class _PythonSecurityVisitor(ast.NodeVisitor):
                     "Attackers can forge arbitrary tokens and bypass authentication completely.",
                     "Enable signature verification and specify an explicit allowed `algorithms=[...]` list.",
                 )
-            elif "none" in call_src and "algorithm" in call_src:
-                self._add(
-                    node,
-                    FindingSeverity.CRITICAL,
-                    0.94,
-                    "Insecure JWT 'none' algorithm permitted (CWE-347)",
-                    "Allowing the 'none' JWT algorithm lets attackers submit unsigned tokens.",
-                    "Complete authentication bypass.",
-                    "Restrict algorithms strictly to strong signed algorithms (e.g., `['HS256']` or `['RS256']`).",
-                )
+            else:
+                alg_kw = next((kw.value for kw in node.keywords if kw.arg == "algorithms"), None)
+                allows_none = False
+                if isinstance(alg_kw, (ast.List, ast.Tuple, ast.Set)):
+                    allows_none = any(
+                        isinstance(elt, ast.Constant)
+                        and isinstance(elt.value, str)
+                        and elt.value.lower() == "none"
+                        for elt in alg_kw.elts
+                    )
+                elif isinstance(alg_kw, ast.Constant) and isinstance(alg_kw.value, str) and alg_kw.value.lower() == "none":
+                    allows_none = True
+                if allows_none:
+                    self._add(
+                        node,
+                        FindingSeverity.CRITICAL,
+                        0.94,
+                        "Insecure JWT 'none' algorithm permitted (CWE-347)",
+                        "Allowing the 'none' JWT algorithm lets attackers submit unsigned tokens.",
+                        "Complete authentication bypass.",
+                        "Restrict algorithms strictly to strong signed algorithms (e.g., `['HS256']` or `['RS256']`).",
+                    )
 
         # 4. Insecure deserialization
         if call_name in {"pickle.load", "pickle.loads", "cPickle.load", "cPickle.loads", "marshal.loads", "shelve.open"}:
@@ -882,7 +912,13 @@ def _collect_static_js_object_literals(source: str) -> set[str]:
     return static_objs
 
 
-def _is_safe_static_dom_write(line: str, line_idx: int, lines: list[str], static_objs: set[str]) -> bool:
+def _is_safe_static_dom_write(
+    line: str,
+    line_idx: int,
+    lines: list[str],
+    static_objs: set[str],
+    source: str = "",
+) -> bool:
     """Return True if an `innerHTML=` / `outerHTML=` assignment only writes a static literal or static map entry."""
     if "dangerouslySetInnerHTML" in line or "document.write" in line:
         return False
@@ -925,9 +961,14 @@ def _is_safe_static_dom_write(line: str, line_idx: int, lines: list[str], static
             collected += "\n" + lines[cur_idx]
         return False
 
-    # Lookup into a verified all-static object literal (e.g., `captions[viewMode]`).
+    # Lookup into a verified all-static object literal (e.g., `captions[viewMode]`),
+    # only when that map is not mutated dynamically elsewhere in the file.
     lookup = re.fullmatch(r"""([A-Za-z_$][\w$]*)\s*\[[^\]]+\]\s*;?""", rhs)
-    return bool(lookup and lookup.group(1) in static_objs)
+    if lookup and lookup.group(1) in static_objs:
+        name = lookup.group(1)
+        is_mutated = bool(re.search(rf"\b{re.escape(name)}\s*\[[^\]]+\]\s*=", source))
+        return not is_mutated
+    return False
 
 
 def _is_shadcn_chart_style_tag(source: str, lines: list[str], line_idx: int) -> bool:
@@ -1163,7 +1204,7 @@ def _analyze_js_node_architecture_security(
             dec_window = "\n".join(dec_lines)
             is_public = ("@Public()" in dec_window) or class_is_public
             has_guard = ("@UseGuards(" in dec_window) or (class_has_guard and "@Public()" not in dec_window)
-            if "webhook" in sub_path:
+            if "webhook" in full_route:
                 sig_check = re.search(
                     r"signature|hmac|constructevent|verifywebhook|x-webhook",
                     source,
@@ -1188,10 +1229,14 @@ def _analyze_js_node_architecture_security(
                 continue
             if not is_public or has_guard:
                 continue
-            # Intentionally public root POST submission forms (e.g., @Controller('contact') @Post(), @Controller('subscribers') @Post()).
-            if http_method == "POST" and any(h in full_route for h in _SAFE_PUBLIC_MUTATION_HINTS):
-                continue
-            if any(h in sub_path for h in _SAFE_PUBLIC_MUTATION_HINTS):
+            # Intentionally public root POST submission forms only (never suppress PUT/PATCH/DELETE or nested admin routes).
+            route_segments = [s for s in full_route.split("/") if s]
+            is_admin_route = any(s in {"admin", "admins", "internal", "system"} for s in route_segments)
+            if (
+                http_method == "POST"
+                and not is_admin_route
+                and any(seg in _SAFE_PUBLIC_MUTATION_HINTS for seg in route_segments)
+            ):
                 continue
             findings.append(
                 FindingSchema(

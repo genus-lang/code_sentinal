@@ -178,9 +178,18 @@ export function GitHubConnectCard({ connection, onChange, compact = false }: Git
     setOauthLoading(true);
     try {
       const { auth_url } = await api.getGitHubOAuthUrl();
-      window.location.href = auth_url;
-    } catch {
+      const parsed = new URL(auth_url);
+      if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "github.com") {
+        throw new Error("Unexpected OAuth authorization URL.");
+      }
+      window.location.href = parsed.toString();
+    } catch (err) {
       setOauthLoading(false);
+      toast({
+        tone: "info",
+        title: "Using GitHub verification code flow",
+        description: err instanceof Error ? err.message : "Web OAuth unavailable.",
+      });
       setDeviceOpen(true);
     }
   };
@@ -475,13 +484,23 @@ export function GitHubConnectCard({ connection, onChange, compact = false }: Git
         open={tokenOpen}
         onClose={() => {
           setTokenOpen(false);
+          setTokenInput("");
           setTokenError(null);
         }}
         title="Link GitHub with Personal Access Token"
         description="Alternative direct link without registering an OAuth App."
         footer={
           <>
-            <Button variant="outline" onClick={() => setTokenOpen(false)}>Cancel</Button>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setTokenOpen(false);
+                setTokenInput("");
+                setTokenError(null);
+              }}
+            >
+              Cancel
+            </Button>
             <Button type="submit" form="gh-token-form" loading={submitting}>
               Verify &amp; Link Account
             </Button>
@@ -494,7 +513,7 @@ export function GitHubConnectCard({ connection, onChange, compact = false }: Git
             <a
               href="https://github.com/settings/tokens/new?scopes=repo,read:user&description=CodeSentinel+AI"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 text-brand font-medium hover:underline"
             >
               Generate pre-configured token on GitHub

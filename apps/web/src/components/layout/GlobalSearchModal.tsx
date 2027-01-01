@@ -16,11 +16,19 @@ export function GlobalSearchModal() {
   const [repos, setRepos] = React.useState<Repository[]>([]);
   const [findings, setFindings] = React.useState<Array<Finding & { repoName: string }>>([]);
   const [loading, setLoading] = React.useState(false);
+  const [searchError, setSearchError] = React.useState<string | null>(null);
+
+  const closeModal = React.useCallback(() => {
+    setSearchOpen(false);
+    setQuery("");
+    setSearchError(null);
+  }, [setSearchOpen]);
 
   React.useEffect(() => {
     if (!searchOpen) return;
     let active = true;
     setLoading(true);
+    setSearchError(null);
     (async () => {
       try {
         const repoList = await api.listRepositories();
@@ -39,8 +47,12 @@ export function GlobalSearchModal() {
           }
         }
         if (active) setFindings(allFindings);
-      } catch {
-        // leave empty when backend offline
+      } catch (err) {
+        if (active) {
+          setRepos([]);
+          setFindings([]);
+          setSearchError(err instanceof Error ? err.message : "Could not reach backend API.");
+        }
       } finally {
         if (active) setLoading(false);
       }
@@ -52,12 +64,17 @@ export function GlobalSearchModal() {
 
   React.useEffect(() => {
     if (!searchOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSearchOpen(false);
+      if (e.key === "Escape") closeModal();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [searchOpen, setSearchOpen]);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [searchOpen, closeModal]);
 
   const q = query.trim().toLowerCase();
   const matchedRepos = repos.filter(
@@ -97,7 +114,7 @@ export function GlobalSearchModal() {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.14 }}
             className="absolute inset-0 bg-black/60 backdrop-blur-[2px]"
-            onClick={() => setSearchOpen(false)}
+            onClick={closeModal}
           />
           <motion.div
             initial={{ opacity: 0, scale: 0.97, y: -8 }}
@@ -110,6 +127,7 @@ export function GlobalSearchModal() {
               <Search className="h-4 w-4 text-fg-muted shrink-0" />
               <input
                 autoFocus
+                aria-label="Search repositories, files, or findings"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search repositories, files, or findings..."
@@ -176,7 +194,13 @@ export function GlobalSearchModal() {
                 </div>
               )}
 
-              {!loading && matchedRepos.length === 0 && matchedFindings.length === 0 && (
+              {!loading && searchError && (
+                <div className="px-3 py-6 text-center text-[12.5px] text-critical">
+                  {searchError}
+                </div>
+              )}
+
+              {!loading && !searchError && matchedRepos.length === 0 && matchedFindings.length === 0 && (
                 <div className="px-3 py-8 text-center text-[12.5px] text-fg-muted">
                   No matching repositories or findings found.
                 </div>

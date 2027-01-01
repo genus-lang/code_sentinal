@@ -46,6 +46,7 @@ _DETERMINISTIC_SOURCES: frozenset[str] = frozenset(
         "VULTURE",
         "PIP_AUDIT",
         "NPM_AUDIT",
+        "PNPM_AUDIT",
         "OSV_SCANNER",
         "DEAD_CODE_AGENT",
         "SECURITY_AGENT",
@@ -69,6 +70,7 @@ _SOURCE_FAMILIES: dict[str, str] = {
     "VULTURE": "vulture",
     "PIP_AUDIT": "dep_audit",
     "NPM_AUDIT": "dep_audit",
+    "PNPM_AUDIT": "dep_audit",
     "OSV_SCANNER": "dep_audit",
     "AI_QUALITY_AGENT": "internal_ai_audit",
     "AI_LLM_REVIEW": "llm",
@@ -83,27 +85,29 @@ def infer_detection_source(finding: FindingSchema) -> str:
     if finding.detection_sources:
         return finding.detection_sources[0]
     title_l = finding.title.lower()
-    desc_l = finding.description.lower()
     ev_l = finding.evidence.lower()
-    combined = f"{title_l} {desc_l} {ev_l}"
 
     if finding.category == FindingCategory.SYNTAX:
         return "AST_SYNTAX"
-    if "[ruff" in combined or "ruff (" in combined or re.search(r"\[[efwbs]\d{3,4}\]", title_l):
+    if title_l.startswith("[ruff") or "ruff (" in ev_l or re.search(r"\[[efwbs]\d{3,4}\]", title_l):
         return "RUFF"
-    if "bandit" in combined or re.search(r"\[b\d{3}\]", title_l):
+    if title_l.startswith("[bandit:") or re.search(r"\[b\d{3}\]", title_l):
         return "BANDIT"
-    if "gitleaks" in combined:
+    if title_l.startswith("[gitleaks:"):
         return "GITLEAKS"
-    if "semgrep" in combined:
+    if title_l.startswith("[semgrep:"):
         return "SEMGREP"
-    if "vulture" in combined:
+    if title_l.startswith("[vulture]"):
         return "VULTURE"
-    if "pip-audit" in combined:
+    if title_l.startswith("[osv:"):
+        return "OSV_SCANNER"
+    if title_l.startswith("[pnpm:"):
+        return "PNPM_AUDIT"
+    if "pip-audit" in ev_l:
         return "PIP_AUDIT"
-    if "npm audit" in combined:
+    if "npm audit" in ev_l:
         return "NPM_AUDIT"
-    if "prompt injection" in combined or "prompt-guard" in combined:
+    if title_l.startswith("potential prompt injection"):
         return "PROMPT_GUARD"
     if "[llm]" in title_l or "llm review" in ev_l or "ai-inferred" in ev_l:
         return "AI_LLM_REVIEW"
@@ -262,6 +266,16 @@ class EvidenceValidator:
             winner = candidate if cand_rank < existing_rank else existing
             loser = existing if winner is candidate else candidate
 
+            # Always pick the most conservative removal_safety when deduplicating.
+            safety_rank = {
+                RemovalSafety.UNSAFE_TO_REMOVE: 3,
+                RemovalSafety.EXTERNALLY_REFERENCED: 2,
+                RemovalSafety.POTENTIALLY_UNUSED: 1,
+                RemovalSafety.SAFE_TO_REMOVE: 0,
+            }
+            safety_candidates = [s for s in (existing.removal_safety, candidate.removal_safety) if s is not None]
+            merged_safety = max(safety_candidates, key=lambda s: safety_rank.get(s, 0)) if safety_candidates else None
+
             # Keep strongest observed confidence — do NOT inflate merely because two agents repeated each other.
             merged[existing_key] = winner.model_copy(
                 update={
@@ -269,8 +283,9 @@ class EvidenceValidator:
                     "corroboration_count": count_independent_families(combined_sources),
                     "confidence": round(max(existing.confidence, candidate.confidence), 2),
                     "evidence": winner.evidence or loser.evidence,
-                    "auto_fix_available": winner.auto_fix_available or loser.auto_fix_available,
-                    "removal_safety": winner.removal_safety or loser.removal_safety,
+                    "auto_fix_available": (winner.auto_fix_available or loser.auto_fix_available)
+                    and merged_safety not in {RemovalSafety.UNSAFE_TO_REMOVE, RemovalSafety.EXTERNALLY_REFERENCED},
+                    "removal_safety": merged_safety,
                 }
             )
 
@@ -327,7 +342,7 @@ class EvidenceValidator:
                 knowledge_graph is not None
                 and f.category == FindingCategory.DEAD_CODE
                 and f.removal_safety == RemovalSafety.SAFE_TO_REMOVE
-                and ("function" in f.title.lower() or "class" in f.title.lower())
+                and f.title.lower().startswith(("unused function '", "unused class '"))
             ):
                 match = _DEAD_SYMBOL_RE.search(f.title)
                 if match and knowledge_graph.is_referenced_externally(f.file, match.group(1)):

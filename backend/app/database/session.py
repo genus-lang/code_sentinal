@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import get_settings
@@ -16,16 +16,23 @@ class Base(DeclarativeBase):
 
 def _build_engine():
     settings = get_settings()
-    connect_args = (
-        {"check_same_thread": False}
-        if settings.database_url.startswith("sqlite")
-        else {}
-    )
-    return create_engine(
+    is_sqlite = settings.database_url.startswith("sqlite")
+    connect_args = {"check_same_thread": False, "timeout": 15} if is_sqlite else {}
+    eng = create_engine(
         settings.database_url,
         connect_args=connect_args,
+        pool_pre_ping=not is_sqlite,
         future=True,
     )
+    if is_sqlite:
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+    return eng
 
 
 engine = _build_engine()
@@ -92,14 +99,17 @@ def _ensure_additive_columns() -> None:
                 conn.execute(text("ALTER TABLE patches ADD COLUMN explanation TEXT"))
             if "strategy" not in p_cols:
                 conn.execute(text("ALTER TABLE patches ADD COLUMN strategy VARCHAR(32) DEFAULT 'deterministic'"))
+            is_pg = engine.dialect.name == "postgresql"
             if "syntax_check_passed" not in p_cols:
-                conn.execute(text("ALTER TABLE patches ADD COLUMN syntax_check_passed BOOLEAN DEFAULT 1"))
+                default_true = "TRUE" if is_pg else "1"
+                conn.execute(text(f"ALTER TABLE patches ADD COLUMN syntax_check_passed BOOLEAN DEFAULT {default_true}"))
             if "status" not in p_cols:
                 conn.execute(text("ALTER TABLE patches ADD COLUMN status VARCHAR(32) DEFAULT 'PENDING_REVIEW'"))
             if "reviewer_note" not in p_cols:
                 conn.execute(text("ALTER TABLE patches ADD COLUMN reviewer_note TEXT"))
             if "updated_at" not in p_cols:
-                conn.execute(text("ALTER TABLE patches ADD COLUMN updated_at DATETIME"))
+                dt_type = "TIMESTAMP WITH TIME ZONE" if is_pg else "DATETIME"
+                conn.execute(text(f"ALTER TABLE patches ADD COLUMN updated_at {dt_type}"))
 
 
 def get_db() -> Generator[Session, None, None]:

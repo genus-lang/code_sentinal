@@ -11,7 +11,6 @@ import {
   CircleDot,
   ExternalLink,
   GitPullRequest,
-  Loader2,
   Search,
   SearchCode,
   ShieldAlert,
@@ -142,6 +141,9 @@ function FindingsInner() {
         }
       })
       .catch((err) => {
+        if (!mounted) return;
+        setAnalysis(null);
+        setFindings([]);
         toast({
           tone: "error",
           title: "Failed to load findings",
@@ -159,6 +161,20 @@ function FindingsInner() {
   React.useEffect(() => {
     setExplanation(null);
   }, [activeFinding?.id]);
+
+  React.useEffect(() => {
+    if (!activeFinding) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActiveFinding(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [activeFinding]);
 
   const counts = React.useMemo(() => {
     const map: Record<string, number> = { ALL: findings.length };
@@ -212,7 +228,7 @@ function FindingsInner() {
     try {
       const updated = await api.updateFindingFeedback(finding.id, { status });
       setFindings((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
-      setActiveFinding(updated);
+      setActiveFinding((prev) => (prev && prev.id === updated.id ? updated : prev));
       toast({
         tone: "info",
         title: `Finding marked ${status}`,
@@ -353,9 +369,7 @@ function FindingsInner() {
       setFindings((prev) =>
         prev.map((f) => (f.id === finding.id ? { ...f, status: "APPROVED_FIX" } : f)),
       );
-      if (activeFinding?.id === finding.id) {
-        setActiveFinding({ ...finding, status: "APPROVED_FIX" });
-      }
+      setActiveFinding((prev) => (prev && prev.id === finding.id ? { ...prev, status: "APPROVED_FIX" } : prev));
       setAutoPrConfirmFinding(null);
       toast({
         tone: "success",
@@ -570,6 +584,9 @@ function FindingsInner() {
           <option value="ALL">All statuses</option>
           <option value="OPEN">Open</option>
           <option value="APPROVED_FIX">Approved Fix</option>
+          <option value="FALSE_POSITIVE">False Positive</option>
+          <option value="ACCEPTED_RISK">Accepted Risk</option>
+          <option value="RESOLVED">Resolved</option>
         </select>
         <select
           value={minConfidence}
@@ -748,6 +765,8 @@ function FindingsInner() {
               animate={{ x: 0 }}
               exit={{ x: "100%" }}
               transition={{ duration: 0.2, ease: "easeOut" }}
+              role="dialog"
+              aria-modal="true"
               className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-border bg-surface shadow-2xl"
               aria-label="Finding details"
             >
@@ -910,8 +929,8 @@ function FindingsInner() {
                     </div>
                     <p className="text-[12.5px] text-fg">{explanation.root_cause}</p>
                     <ul className="list-disc pl-4 space-y-1 text-[12px] text-fg-secondary">
-                      {explanation.suggested_fix_steps.map((s) => (
-                        <li key={s}>{s}</li>
+                      {explanation.suggested_fix_steps.map((s, idx) => (
+                        <li key={`${idx}-${s.slice(0, 24)}`}>{s}</li>
                       ))}
                     </ul>
                     <p className="text-[11px] text-fg-muted">{explanation.confidence_note}</p>
@@ -1017,11 +1036,7 @@ function FindingsInner() {
                     onClick={() => handleGenerateFix(activeFinding)}
                     loading={generatingFix}
                   >
-                    {generatingFix ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <WandSparkles className="h-3.5 w-3.5" />
-                    )}
+                    {!generatingFix && <WandSparkles className="h-3.5 w-3.5" />}
                     Generate Fix
                   </Button>
                   {isGitHubRepo && (
@@ -1074,8 +1089,9 @@ function FindingsInner() {
               <select
                 id="batch-min-sev"
                 value={batchMinSeverity}
+                disabled={Boolean(batchResult)}
                 onChange={(e) => setBatchMinSeverity(e.target.value as "CRITICAL" | "HIGH" | "MEDIUM")}
-                className="h-9 w-full rounded-md border border-border bg-surface-2 px-2.5 text-[12.5px] text-fg"
+                className="h-9 w-full rounded-md border border-border bg-surface-2 px-2.5 text-[12.5px] text-fg disabled:opacity-60"
               >
                 <option value="CRITICAL">Critical only</option>
                 <option value="HIGH">High &amp; Critical</option>
@@ -1091,9 +1107,10 @@ function FindingsInner() {
                 type="number"
                 min={1}
                 max={25}
+                disabled={Boolean(batchResult)}
                 value={batchMaxIssues}
                 onChange={(e) => setBatchMaxIssues(Math.min(25, Math.max(1, Number(e.target.value) || 1)))}
-                className="h-9 w-full rounded-md border border-border bg-surface-2 px-2.5 font-mono text-[12.5px] text-fg"
+                className="h-9 w-full rounded-md border border-border bg-surface-2 px-2.5 font-mono text-[12.5px] text-fg disabled:opacity-60"
               />
             </div>
           </div>

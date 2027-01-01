@@ -32,6 +32,8 @@ def _resolve_python_tool(name: str) -> list[str] | None:
             [sys.executable, "-m", name, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -44,7 +46,15 @@ def _resolve_python_tool(name: str) -> list[str] | None:
 
 def _get_version(cmd: list[str]) -> str | None:
     try:
-        proc = subprocess.run([*cmd, "--version"], capture_output=True, text=True, timeout=10, check=False)
+        proc = subprocess.run(
+            [*cmd, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
         if proc.returncode == 0:
             return (proc.stdout or proc.stderr).strip().splitlines()[0][:80]
     except (OSError, subprocess.TimeoutExpired):
@@ -180,6 +190,8 @@ def run_bandit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatu
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
         )
@@ -194,6 +206,14 @@ def run_bandit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatu
 
     stdout = (proc.stdout or "").strip()
     if not stdout:
+        if proc.returncode not in (0, 1):
+            return [], ToolExecutionStatus(
+                tool="bandit",
+                available=True,
+                ran=False,
+                version=version,
+                error=(proc.stderr or f"Bandit exited with code {proc.returncode}").strip()[:250],
+            )
         return [], ToolExecutionStatus(tool="bandit", available=True, ran=True, version=version, findings_count=0)
 
     try:
@@ -217,7 +237,8 @@ def run_bandit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatu
         line_no = max(int(item.get("line_number") or 1), 1)
         if test_id == "B311" and is_non_crypto_random_usage(repo_root, rel_path, line_no):
             continue
-        end_line = max(line_no, int(item.get("end_col_offset") and line_no or line_no))
+        line_range = item.get("line_range") or []
+        end_line = max(line_no, max((int(x) for x in line_range if isinstance(x, int)), default=line_no))
         issue_text = str(item.get("issue_text") or "Bandit security warning")
         cwe = (item.get("issue_cwe") or {}).get("id")
         cwe_label = f" (CWE-{cwe})" if cwe else ""
@@ -271,6 +292,8 @@ def _is_git_tracked(repo_root: Path, rel_path: str) -> bool | None:
             ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", rel_path],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -304,7 +327,15 @@ def run_gitleaks(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSta
         "--redact",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [], ToolExecutionStatus(
             tool="gitleaks",
@@ -316,6 +347,14 @@ def run_gitleaks(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSta
 
     stdout = (proc.stdout or "").strip()
     if not stdout:
+        if proc.returncode not in (0, 1):
+            return [], ToolExecutionStatus(
+                tool="gitleaks",
+                available=True,
+                ran=False,
+                version=version,
+                error=(proc.stderr or f"Gitleaks exited with code {proc.returncode}").strip()[:250],
+            )
         return [], ToolExecutionStatus(tool="gitleaks", available=True, ran=True, version=version, findings_count=0)
 
     try:
@@ -349,10 +388,12 @@ def run_gitleaks(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSta
         # Ignore the well-known stock NestJS README Shields.io sample badge token URL.
         if rule == "generic-api-key" and rel.lower().endswith("readme.md"):
             try:
-                readme_lines = (repo_root / rel).read_text(encoding="utf-8", errors="ignore").splitlines()
-                line_txt = readme_lines[line_no - 1] if 1 <= line_no <= len(readme_lines) else ""
-                if "img.shields.io/circleci/" in line_txt and "nestjs/nest" in line_txt:
-                    continue
+                candidate = (repo_root / rel).resolve()
+                if candidate.is_file() and candidate.is_relative_to(repo_root.resolve()):
+                    readme_lines = candidate.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    line_txt = readme_lines[line_no - 1] if 1 <= line_no <= len(readme_lines) else ""
+                    if "img.shields.io/circleci/" in line_txt and "nestjs/nest" in line_txt:
+                        continue
             except OSError:
                 pass
         findings.append(
@@ -403,7 +444,23 @@ def run_pip_audit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSt
     version = _get_version(base_cmd)
     cmd = [*base_cmd, "-r", str(req_file), "-f", "json", "--progress-spinner", "off"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if proc.returncode not in (0, 1) and not (proc.stdout or "").strip():
+            return [], ToolExecutionStatus(
+                tool="pip-audit",
+                available=True,
+                ran=False,
+                version=version,
+                error=(proc.stderr or f"pip-audit exited with code {proc.returncode}").strip()[:250],
+            )
         payload = json.loads(proc.stdout or "{}")
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return [], ToolExecutionStatus(
@@ -472,10 +529,16 @@ def run_npm_audit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionSt
             cwd=str(repo_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
         )
         payload = json.loads(proc.stdout or "{}")
+        if not isinstance(payload, dict) or (payload.get("error") and not payload.get("vulnerabilities")):
+            err_obj = payload.get("error") if isinstance(payload, dict) else None
+            msg = str((err_obj or {}).get("summary") or err_obj or "npm audit failed.")[:250]
+            return [], ToolExecutionStatus(tool="npm-audit", available=True, ran=False, version=version, error=msg)
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return [], ToolExecutionStatus(
             tool="npm-audit",
@@ -548,11 +611,29 @@ def run_pnpm_audit(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionS
             cwd=str(repo_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
         )
         raw_out = (proc.stdout or "").strip()
+        if not raw_out and proc.returncode not in (0, 1):
+            return [], ToolExecutionStatus(
+                tool="pnpm-audit",
+                available=True,
+                ran=False,
+                version=version,
+                error=(proc.stderr or f"pnpm audit exited with code {proc.returncode}").strip()[:250],
+            )
         payload = json.loads(raw_out) if raw_out.startswith("{") else {}
+        if not isinstance(payload, dict) or (payload.get("error") and not payload.get("advisories")):
+            return [], ToolExecutionStatus(
+                tool="pnpm-audit",
+                available=True,
+                ran=False,
+                version=version,
+                error=str((payload or {}).get("error") or "pnpm audit returned invalid JSON.")[:250],
+            )
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return [], ToolExecutionStatus(
             tool="pnpm-audit",
@@ -623,10 +704,20 @@ def run_osv_scanner(repo_root: Path) -> tuple[list[FindingSchema], ToolExecution
             cwd=str(repo_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
         )
         raw_out = (proc.stdout or "").strip()
+        if not raw_out and proc.returncode not in (0, 1):
+            return [], ToolExecutionStatus(
+                tool="osv-scanner",
+                available=True,
+                ran=False,
+                version=version,
+                error=(proc.stderr or f"osv-scanner exited with code {proc.returncode}").strip()[:250],
+            )
         payload = json.loads(raw_out) if raw_out.startswith("{") else {}
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return [], ToolExecutionStatus(
@@ -699,22 +790,48 @@ def looks_like_placeholder(value: str) -> bool:
     # Masked UI strings such as '••••••••', '●●●●', '****', '····', 'xxxx'
     if re.fullmatch(r"[*•●·▪xX\-_]+", stripped):
         return True
-    placeholders = (
+    exact_placeholders = {
         "changeme",
         "change-me",
+        "change_me",
         "replace-me",
         "replace_me",
         "example",
         "placeholder",
-        "your_",
-        "your-",
-        "<your",
-        "xxx",
         "dummy",
         "fake",
         "test",
+        "testing",
         "localhost",
         "none",
         "null",
+        "todo",
+        "tbd",
+        "sample",
+        "password",
+        "secret",
+    }
+    if lower in exact_placeholders:
+        return True
+    prefix_placeholders = (
+        "your_",
+        "your-",
+        "<your",
+        "changeme",
+        "change-me",
+        "change_me",
+        "replace-me",
+        "replace_me",
+        "example_",
+        "example-",
+        "placeholder",
+        "dummy_",
+        "dummy-",
+        "fake_",
+        "fake-",
+        "xxx",
     )
-    return any(p in lower for p in placeholders)
+    if lower.startswith(prefix_placeholders):
+        return True
+    tokens = [t for t in re.split(r"[\s_\-./:]+", lower) if t]
+    return bool(tokens) and all(t in exact_placeholders or re.fullmatch(r"[*•●·▪x]+", t) for t in tokens)

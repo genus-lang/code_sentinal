@@ -122,6 +122,13 @@ SAFE_TEMPLATE_FILES: frozenset[str] = frozenset(
 )
 
 SAFE_REPO_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_WIN_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
 
 
 def is_secret_file(path: Path) -> bool:
@@ -138,6 +145,9 @@ def should_ignore_dir(dir_name: str) -> bool:
 
 def sanitize_name(name: str, fallback: str = "repository") -> str:
     cleaned = SAFE_REPO_NAME_RE.sub("-", name.strip()).strip("-._")
+    stem = cleaned.split(".", 1)[0].lower()
+    if stem in _WIN_RESERVED_NAMES:
+        cleaned = f"file-{cleaned}"
     return cleaned[:80] or fallback
 
 
@@ -157,7 +167,12 @@ def is_safe_relative_path(raw_path: str) -> bool:
 def parse_gitignore_patterns(repo_root: Path) -> list[str]:
     """Load simple glob patterns from a root .gitignore file."""
     gitignore = repo_root / ".gitignore"
-    if not gitignore.is_file():
+    if not gitignore.is_file() or gitignore.is_symlink():
+        return []
+    try:
+        if not gitignore.resolve().is_relative_to(repo_root.resolve()):
+            return []
+    except OSError:
         return []
     patterns: list[str] = []
     try:

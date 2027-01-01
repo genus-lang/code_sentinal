@@ -8,7 +8,12 @@ keep them persistently across browser refreshes and backend restarts without edi
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
+import os
+import re
+import tempfile
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -27,6 +32,8 @@ DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:3b"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 _PREFS_PATH = Path("./storage/llm_preferences.json")
+_PREFS_LOCK = threading.Lock()
+_SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._\-/:]{1,120}$")
 
 
 @dataclass
@@ -62,13 +69,36 @@ def validate_api_key(raw_key: str) -> str:
     return cleaned
 
 
+def validate_model_name(raw_model: str) -> str:
+    cleaned = raw_model.strip()
+    if not cleaned:
+        return ""
+    if ".." in cleaned or not _SAFE_MODEL_NAME_RE.match(cleaned):
+        raise ValueError("Model name contains invalid characters.")
+    return cleaned
+
+
 def validate_ollama_base_url(url: str) -> str:
     cleaned = url.strip().rstrip("/")
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("Ollama URL must start with http:// or https://.")
-    if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+    if parsed.username or parsed.password:
+        raise ValueError("Ollama URL must not include embedded credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Ollama URL must not include query parameters or fragments.")
+    host = parsed.hostname.lower()
+    is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+    if parsed.scheme == "http" and not is_loopback:
         raise ValueError("Plain HTTP is only allowed for localhost Ollama endpoints.")
+    if not is_loopback:
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                raise ValueError("Private or link-local Ollama IP addresses are not allowed over HTTPS.")
+        except ValueError as exc:
+            if "not allowed" in str(exc):
+                raise
     return cleaned
 
 
@@ -78,10 +108,12 @@ def load_llm_preferences(path: Path | None = None) -> LLMPreferences:
         return LLMPreferences()
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return LLMPreferences()
         raw_mode = str(raw.get("mode", "")).lower()
         mode: LLMMode = raw_mode if raw_mode in {"cloud", "groq", "ollama"} else "cloud"  # type: ignore[assignment]
         base_url = validate_ollama_base_url(str(raw.get("ollama_base_url") or DEFAULT_OLLAMA_BASE_URL))
-        model = str(raw.get("ollama_model") or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
+        model = validate_model_name(str(raw.get("ollama_model") or DEFAULT_OLLAMA_MODEL)) or DEFAULT_OLLAMA_MODEL
         return LLMPreferences(
             mode=mode,
             ollama_base_url=base_url,
@@ -97,22 +129,36 @@ def load_llm_preferences(path: Path | None = None) -> LLMPreferences:
 
 def save_llm_preferences(prefs: LLMPreferences, path: Path | None = None) -> LLMPreferences:
     validated_url = validate_ollama_base_url(prefs.ollama_base_url)
-    cleaned_model = prefs.ollama_model.strip() or DEFAULT_OLLAMA_MODEL
+    cleaned_model = validate_model_name(prefs.ollama_model) or DEFAULT_OLLAMA_MODEL
+    cleaned_gemini_model = validate_model_name(prefs.gemini_model or "")
+    cleaned_groq_model = validate_model_name(prefs.groq_model or "")
     cleaned_mode: LLMMode = prefs.mode if prefs.mode in {"cloud", "groq", "ollama"} else "cloud"  # type: ignore[assignment]
     final = LLMPreferences(
         mode=cleaned_mode,
         ollama_base_url=validated_url,
         ollama_model=cleaned_model,
         gemini_api_key_enc=prefs.gemini_api_key_enc or "",
-        gemini_model=(prefs.gemini_model or "").strip(),
+        gemini_model=cleaned_gemini_model,
         groq_api_key_enc=prefs.groq_api_key_enc or "",
-        groq_model=(prefs.groq_model or "").strip(),
+        groq_model=cleaned_groq_model,
     )
     target = path or _PREFS_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(asdict(final), indent=2), encoding="utf-8")
-    with contextlib.suppress(OSError):
-        target.chmod(0o600)
+    payload = json.dumps(asdict(final), indent=2)
+    with _PREFS_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".llm_prefs_", suffix=".tmp")
+        try:
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, target)
+            with contextlib.suppress(OSError):
+                target.chmod(0o600)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
     return final
 
 
@@ -207,6 +253,9 @@ def get_effective_llm_settings(
                 "llm_api_key": saved_gemini,
                 "llm_base_url": "",
                 "llm_model": prefs.gemini_model or fallback_model,
+                "llm_fast_model": "",
+                "llm_reasoning_model": "",
+                "llm_coding_model": "",
             }
         )
 

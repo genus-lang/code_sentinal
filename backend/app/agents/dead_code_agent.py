@@ -200,6 +200,8 @@ class DeadCodeAgent:
             if not is_init:
                 type_checking_lines = _collect_type_checking_lines(tree)
                 for imp_node in _iter_top_imports(tree):
+                    if isinstance(imp_node, ast.ImportFrom) and imp_node.module == "__future__":
+                        continue
                     if imp_node.lineno in type_checking_lines:
                         continue
                     line_txt = lines[imp_node.lineno - 1] if 1 <= imp_node.lineno <= len(lines) else ""
@@ -211,7 +213,7 @@ class DeadCodeAgent:
                         bound = alias.asname or alias.name.split(".")[0]
                         if bound.startswith("_"):
                             continue
-                        if bound not in local_refs and bound not in other_refs:
+                        if bound not in local_refs:
                             findings.append(
                                 FindingSchema(
                                     file=rel_path,
@@ -263,7 +265,7 @@ class DeadCodeAgent:
                         name.startswith("_")
                         or name == "main"
                         or (rel_path, name) in route_handlers
-                        or rel_path in entry_points and name in {"app", "handler", "lambda_handler"}
+                        or (rel_path in entry_points and name in {"app", "handler", "lambda_handler"})
                         or bool(stmt.decorator_list)
                         or name in other_refs
                         or name in local_refs
@@ -369,6 +371,7 @@ class DeadCodeAgent:
 
             # E. Dead constant conditions
             for start_l, end_l, msg in find_dead_conditions(tree):
+                has_branch = "review manually" in msg
                 findings.append(
                     FindingSchema(
                         file=rel_path,
@@ -382,8 +385,8 @@ class DeadCodeAgent:
                         impact="Dead branches obscure intended logic and add maintenance debt.",
                         evidence=lines[start_l - 1].strip()[:200] if 1 <= start_l <= len(lines) else msg,
                         recommendation="Remove the dead branch or replace the constant with the intended predicate.",
-                        auto_fix_available=True,
-                        removal_safety=RemovalSafety.SAFE_TO_REMOVE,
+                        auto_fix_available=not has_branch,
+                        removal_safety=RemovalSafety.POTENTIALLY_UNUSED if has_branch else RemovalSafety.SAFE_TO_REMOVE,
                     )
                 )
                 summary.dead_conditions += 1
@@ -474,13 +477,14 @@ class DeadCodeAgent:
             findings.extend(v_findings)
             tool_statuses.append(v_status)
 
-        # Tally 3-tier summary accurately across all dead-code findings.
-        summary.total_candidates = sum(1 for f in findings if f.category == FindingCategory.DEAD_CODE)
+        # Tally 3-tier summary accurately across dead-code findings only.
+        dc_items = [f for f in findings if f.category == FindingCategory.DEAD_CODE]
+        summary.total_candidates = len(dc_items)
         summary.safe_to_remove = sum(
-            1 for f in findings if f.removal_safety == RemovalSafety.SAFE_TO_REMOVE
+            1 for f in dc_items if f.removal_safety == RemovalSafety.SAFE_TO_REMOVE
         )
         summary.potentially_unused = sum(
-            1 for f in findings if f.removal_safety == RemovalSafety.POTENTIALLY_UNUSED
+            1 for f in dc_items if f.removal_safety == RemovalSafety.POTENTIALLY_UNUSED
         )
 
         return findings, tool_statuses, summary
@@ -767,13 +771,13 @@ def _analyze_js_dead_code(source: str, pf: ParsedFileInfo) -> tuple[list[Finding
                 )
                 unused_imports += 1
 
-    # Detect obvious unreachable statement immediately after return/throw in same indentation level.
+    # Detect obvious unreachable statement immediately after return/throw (skip hoisted function declarations).
     for idx in range(len(lines) - 1):
         curr = lines[idx]
         nxt = lines[idx + 1]
         c_strip = curr.strip()
         n_strip = nxt.strip()
-        if not n_strip or n_strip.startswith(("}", "//", "/*", "*", "case ", "default:", "catch", "finally")):
+        if not n_strip or n_strip.startswith(("}", "//", "/*", "*", "case ", "default:", "catch", "finally", "function ", "async function ")):
             continue
         c_indent = len(curr) - len(curr.lstrip())
         n_indent = len(nxt) - len(nxt.lstrip())

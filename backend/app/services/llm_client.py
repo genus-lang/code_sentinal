@@ -12,6 +12,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -144,45 +145,47 @@ class LLMClient:
         if not self.is_configured:
             raise LLMClientError("LLM provider is not configured (missing LLM_API_KEY).")
 
-        original_model = self.model
-        if task_tier is not None:
-            self.model = self.resolve_model_for_tier(task_tier)
-        try:
-            last_err: Exception | None = None
-            for attempt in range(max_retries + 1):
-                try:
-                    if self.provider == "openai":
-                        return self._call_openai(system_prompt, user_prompt)
-                    if self.provider == "anthropic":
-                        return self._call_anthropic(system_prompt, user_prompt)
-                    if self.provider == "gemini":
-                        return self._call_gemini(system_prompt, user_prompt)
-                    raise LLMClientError(f"Unsupported LLM provider: {self.provider}")
-                except httpx.HTTPStatusError as exc:
-                    last_err = exc
-                    status = exc.response.status_code
-                    if status in {429, 500, 502, 503, 504} and attempt < max_retries:
-                        time.sleep(0.5 * (attempt + 1))
-                        continue
-                    raise LLMClientError(f"LLM HTTP {status} from {self.provider}") from exc
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    last_err = exc
-                    if attempt < max_retries:
-                        time.sleep(0.5 * (attempt + 1))
-                        continue
-                    raise LLMClientError(f"LLM transport error ({self.provider}): {exc}") from exc
+        active_model = self.resolve_model_for_tier(task_tier) if task_tier is not None else self.model
+        last_err: Exception | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                if self.provider == "openai":
+                    return self._call_openai(system_prompt, user_prompt, active_model)
+                if self.provider == "anthropic":
+                    return self._call_anthropic(system_prompt, user_prompt, active_model)
+                if self.provider == "gemini":
+                    return self._call_gemini(system_prompt, user_prompt, active_model)
+                raise LLMClientError(f"Unsupported LLM provider: {self.provider}")
+            except httpx.HTTPStatusError as exc:
+                last_err = exc
+                status = exc.response.status_code
+                if status in {429, 500, 502, 503, 504} and attempt < max_retries:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise LLMClientError(f"LLM HTTP {status} from {self.provider}") from exc
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_err = exc
+                if attempt < max_retries:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise LLMClientError(f"LLM transport error ({self.provider}): {exc}") from exc
 
-            raise LLMClientError(f"LLM request failed: {last_err}")
-        finally:
-            self.model = original_model
+        raise LLMClientError(f"LLM request failed: {last_err}")
 
     def _post(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
         with httpx.Client(timeout=self.timeout, transport=self._transport) as client:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
-            return resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise LLMClientError(f"LLM provider {self.provider} returned invalid JSON.") from exc
+            if not isinstance(data, dict):
+                raise LLMClientError(f"LLM provider {self.provider} returned non-object JSON payload.")
+            return data
 
-    def _call_openai(self, system_prompt: str, user_prompt: str) -> LLMResponse:
+    def _call_openai(self, system_prompt: str, user_prompt: str, model: str | None = None) -> LLMResponse:
+        active_model = model or self.model
         base = self.base_url or "https://api.openai.com/v1"
         url = f"{base}/chat/completions"
         headers = {
@@ -190,7 +193,7 @@ class LLMClient:
             "Content-Type": "application/json",
         }
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": active_model,
             "temperature": self.temperature,
             "response_format": {"type": "json_object"},
             "messages": [
@@ -208,17 +211,18 @@ class LLMClient:
             prompt_tokens=prompt_tok,
             completion_tokens=comp_tok,
             total_tokens=int(usage_raw.get("total_tokens") or (prompt_tok + comp_tok)),
-            estimated_cost_usd=estimate_cost_usd(self.model, prompt_tok, comp_tok),
+            estimated_cost_usd=estimate_cost_usd(active_model, prompt_tok, comp_tok),
         )
         return LLMResponse(
             raw_text=text,
             parsed_json=extract_json_payload(text),
             usage=usage,
             provider="openai",
-            model=self.model,
+            model=active_model,
         )
 
-    def _call_anthropic(self, system_prompt: str, user_prompt: str) -> LLMResponse:
+    def _call_anthropic(self, system_prompt: str, user_prompt: str, model: str | None = None) -> LLMResponse:
+        active_model = model or self.model
         base = self.base_url or "https://api.anthropic.com/v1"
         url = f"{base}/messages"
         headers = {
@@ -227,7 +231,7 @@ class LLMClient:
             "Content-Type": "application/json",
         }
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": active_model,
             "max_tokens": 2048,
             "temperature": self.temperature,
             "system": system_prompt,
@@ -243,19 +247,20 @@ class LLMClient:
             prompt_tokens=prompt_tok,
             completion_tokens=comp_tok,
             total_tokens=prompt_tok + comp_tok,
-            estimated_cost_usd=estimate_cost_usd(self.model, prompt_tok, comp_tok),
+            estimated_cost_usd=estimate_cost_usd(active_model, prompt_tok, comp_tok),
         )
         return LLMResponse(
             raw_text=text,
             parsed_json=extract_json_payload(text),
             usage=usage,
             provider="anthropic",
-            model=self.model,
+            model=active_model,
         )
 
-    def _call_gemini(self, system_prompt: str, user_prompt: str) -> LLMResponse:
+    def _call_gemini(self, system_prompt: str, user_prompt: str, model: str | None = None) -> LLMResponse:
+        active_model = model or self.model
         base = self.base_url or "https://generativelanguage.googleapis.com/v1beta"
-        url = f"{base}/models/{self.model}:generateContent"
+        url = f"{base}/models/{quote(active_model, safe='')}:generateContent"
         headers = {
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
@@ -279,12 +284,12 @@ class LLMClient:
             prompt_tokens=prompt_tok,
             completion_tokens=comp_tok,
             total_tokens=int(usage_raw.get("totalTokenCount") or (prompt_tok + comp_tok)),
-            estimated_cost_usd=estimate_cost_usd(self.model, prompt_tok, comp_tok),
+            estimated_cost_usd=estimate_cost_usd(active_model, prompt_tok, comp_tok),
         )
         return LLMResponse(
             raw_text=text,
             parsed_json=extract_json_payload(text),
             usage=usage,
             provider="gemini",
-            model=self.model,
+            model=active_model,
         )

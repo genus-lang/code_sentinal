@@ -100,12 +100,12 @@ def detect_prompt_injections(source: str, file_path: str) -> list[FindingSchema]
 def neutralize_untrusted_code(source: str, file_path: str, with_line_numbers: bool = True) -> str:
     """Wrap repository source in escaped XML boundaries so embedded tags cannot break out."""
     safe_source = re.sub(
-        r"<\s*/?\s*untrusted_repository_code[^>]*>",
+        r"<\s*/?\s*untrusted_repository_code[^>\n]*>",
         "[REDACTED_DELIMITER]",
         source,
         flags=re.IGNORECASE,
     )
-    safe_file = file_path.replace('"', "'").replace("<", "").replace(">", "")
+    safe_file = file_path.replace('"', "'").replace("<", "").replace(">", "").replace("\r", "").replace("\n", "")
     if with_line_numbers:
         numbered = "\n".join(f"{idx:4d} | {line}" for idx, line in enumerate(safe_source.splitlines(), start=1))
     else:

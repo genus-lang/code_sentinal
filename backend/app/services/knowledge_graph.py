@@ -96,6 +96,11 @@ class SharedKnowledgeGraph:
         resolved_root = repo_root.resolve() if repo_root is not None else None
         external_deps = self.context_map.dependency_graph.external_dependencies
 
+        # Populate import edges first so unresolved relative-import checks see real edges.
+        for edge in self.context_map.dependency_graph.edges:
+            self.imports_by_file[edge.source].append(edge.target)
+            self.reverse_imports[edge.target].append(edge.source)
+
         for pf in self.context_map.files:
             self.files_by_path[pf.path] = pf
             if pf.role == "test":
@@ -168,10 +173,6 @@ class SharedKnowledgeGraph:
                         src = ""
                     if _DYNAMIC_IMPORT_RE.search(src):
                         self.dynamic_import_files.add(pf.path)
-
-        for edge in self.context_map.dependency_graph.edges:
-            self.imports_by_file[edge.source].append(edge.target)
-            self.reverse_imports[edge.target].append(edge.source)
 
         for route in self.context_map.routes:
             self.routes_by_file[route.file].append(route)

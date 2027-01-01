@@ -22,7 +22,7 @@ import { IssueDistribution } from "@/components/dashboard/IssueDistribution";
 import { ActivityChart, type ActivityPoint } from "@/components/dashboard/ActivityChart";
 import { RepositoryTable, type RepoHealthRow } from "@/components/dashboard/RepositoryTable";
 import { SeverityBadge } from "@/components/findings/SeverityBadge";
-import { formatRelativeTime } from "@/lib/utils";
+import { formatRelativeTime, normalizeIsoUtc } from "@/lib/utils";
 
 interface RecentFindingRow extends Finding {
   repoName: string;
@@ -54,67 +54,90 @@ export default function DashboardPage() {
         let analysesCount = 0;
         let validatedCount = 0;
         const sev = { critical: 0, high: 0, medium: 0, low: 0 };
-        const dayMap = new Map<string, ActivityPoint>();
+        const dayMap = new Map<string, { iso: string; point: ActivityPoint }>();
         const rows: RepoHealthRow[] = [];
         const findingsAcc: RecentFindingRow[] = [];
 
-        for (const repo of repos) {
-          const summaries = await api.listRepositoryAnalyses(repo.id);
-          analysesCount += summaries.length;
+        const repoResults = await Promise.allSettled(
+          repos.map(async (repo) => {
+            const summaries = await api.listRepositoryAnalyses(repo.id);
+            let latestDetail: AnalysisDetail | null = null;
+            let validatedDelta = 0;
+            const repoFindings: RecentFindingRow[] = [];
+            if (summaries.length > 0) {
+              latestDetail = await api.getAnalysis(summaries[0].id);
+              const [patches, fList] = await Promise.all([
+                api.listPatches(latestDetail.id).catch(() => []),
+                api.getFindings(latestDetail.id).catch(() => []),
+              ]);
+              validatedDelta = patches.filter((p) => p.validation_status === "PASSED").length;
+              repoFindings.push(
+                ...fList.slice(0, 10).map((f) => ({
+                  ...f,
+                  repoName: repo.repository_name,
+                  detectedAt: latestDetail?.completed_at ?? latestDetail?.started_at ?? null,
+                })),
+              );
+            }
+            const jobDetails = await Promise.all(
+              summaries.slice(0, 15).map((job) =>
+                job.id === latestDetail?.id && latestDetail
+                  ? Promise.resolve(latestDetail)
+                  : api.getAnalysis(job.id).catch(() => null),
+              ),
+            );
+            return { repo, summaries, latestDetail, validatedDelta, repoFindings, jobDetails };
+          }),
+        );
 
-          let latestDetail: AnalysisDetail | null = null;
-          if (summaries.length > 0) {
-            latestDetail = await api.getAnalysis(summaries[0].id);
+        for (const res of repoResults) {
+          if (res.status !== "fulfilled") continue;
+          const { repo, summaries, latestDetail, validatedDelta, repoFindings, jobDetails } = res.value;
+          analysesCount += summaries.filter((j) => j.status === "COMPLETED" || j.status === "PARTIAL").length;
+          if (latestDetail) {
             sev.critical += latestDetail.severity_counts.CRITICAL ?? 0;
             sev.high += latestDetail.severity_counts.HIGH ?? 0;
             sev.medium += latestDetail.severity_counts.MEDIUM ?? 0;
             sev.low += latestDetail.severity_counts.LOW ?? 0;
-
-            const [patches, fList] = await Promise.all([
-              api.listPatches(latestDetail.id),
-              api.getFindings(latestDetail.id),
-            ]);
-            validatedCount += patches.filter((p) => p.validation_status === "PASSED").length;
-            findingsAcc.push(
-              ...fList.slice(0, 5).map((f) => ({
-                ...f,
-                repoName: repo.repository_name,
-                detectedAt: latestDetail?.completed_at ?? latestDetail?.started_at ?? null,
-              })),
-            );
+            validatedCount += validatedDelta;
+            findingsAcc.push(...repoFindings);
           }
-
-          const jobDetails = await Promise.all(
-            summaries.slice(0, 15).map((job) =>
-              job.id === latestDetail?.id && latestDetail
-                ? Promise.resolve(latestDetail)
-                : api.getAnalysis(job.id).catch(() => null),
-            ),
-          );
-
           for (const detail of jobDetails) {
             if (!detail) continue;
             const stamp = detail.completed_at ?? detail.started_at;
             if (!stamp) continue;
-            const label = new Date(stamp).toLocaleDateString(undefined, {
+            const dt = new Date(normalizeIsoUtc(stamp));
+            if (Number.isNaN(dt.getTime())) continue;
+            const iso = dt.toISOString().slice(0, 10);
+            const label = dt.toLocaleDateString(undefined, {
               month: "short",
               day: "numeric",
             });
-            const prev = dayMap.get(label) ?? { date: label, analyses: 0, findings: 0 };
-            prev.analyses += 1;
-            prev.findings += detail.metrics?.total_findings ?? 0;
-            dayMap.set(label, prev);
+            const entry = dayMap.get(iso) ?? { iso, point: { date: label, analyses: 0, findings: 0 } };
+            entry.point.analyses += 1;
+            entry.point.findings += detail.metrics?.total_findings ?? 0;
+            dayMap.set(iso, entry);
           }
-
           rows.push({ repository: repo, latestAnalysis: latestDetail });
         }
+
+        const sevOrder: Record<string, number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
+        findingsAcc.sort((a, b) => {
+          const tA = a.detectedAt ? new Date(normalizeIsoUtc(a.detectedAt)).getTime() : 0;
+          const tB = b.detectedAt ? new Date(normalizeIsoUtc(b.detectedAt)).getTime() : 0;
+          if (tB !== tA) return tB - tA;
+          return (sevOrder[a.severity] ?? 9) - (sevOrder[b.severity] ?? 9);
+        });
+        const sortedActivity = Array.from(dayMap.values())
+          .sort((a, b) => a.iso.localeCompare(b.iso))
+          .map((e) => e.point);
 
         if (!active) return;
         setRepoRows(rows);
         setTotalAnalyses(analysesCount);
         setValidatedFixes(validatedCount);
         setSeverityTotals(sev);
-        setActivity(Array.from(dayMap.values()));
+        setActivity(sortedActivity);
         setRecentFindings(findingsAcc.slice(0, 8));
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : "Failed to load dashboard data.");

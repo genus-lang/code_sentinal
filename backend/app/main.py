@@ -29,12 +29,21 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    origins = list(
+        dict.fromkeys(
+            [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                settings.frontend_url.strip().rstrip("/"),
+            ]
+        )
+    )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+        allow_origins=[o for o in origins if o],
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "Accept", "X-Hub-Signature-256"],
     )
 
     @app.get("/", tags=["root"])

@@ -17,13 +17,13 @@ JS_TS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 def _build_python_module_index(file_paths: set[str]) -> dict[str, str]:
     """Map dotted module names to repository-relative POSIX file paths."""
     index: dict[str, str] = {}
-    for fp in file_paths:
+    for fp in sorted(file_paths):
         if not fp.endswith(".py"):
             continue
         p = PurePosixPath(fp)
         parts = list(p.parts)
         stem = p.stem
-        mod_parts = parts[:-1] if stem == "__init__" else parts[:-1] + [stem]
+        mod_parts = parts[:-1] if stem == "__init__" else [*parts[:-1], stem]
         if mod_parts:
             index[".".join(mod_parts)] = fp
             # Also support src-layout or app-layout relative roots (e.g. backend/app/foo.py -> app.foo)
@@ -58,7 +58,7 @@ def _resolve_python_import(
             for name in names:
                 if name == "*":
                     continue
-                rel = "/".join(base_parts + [name])
+                rel = "/".join([*base_parts, name])
                 candidates.extend([f"{rel}.py", f"{rel}/__init__.py"])
         resolved.extend(cand for cand in candidates if cand in all_files and cand != source_file)
         return resolved, None
@@ -96,8 +96,9 @@ def _resolve_js_ts_import(
             if part == ".":
                 continue
             if part == "..":
-                if parts:
-                    parts.pop()
+                if not parts:
+                    return None, None
+                parts.pop()
             else:
                 parts.append(part)
         normalized = "/".join(parts)
@@ -136,7 +137,7 @@ def _detect_cycles(adj: dict[str, set[str]]) -> list[list[str]]:
                 dfs(nxt)
             elif st == 1 and nxt in stack:
                 idx = stack.index(nxt)
-                cycle = stack[idx:] + [nxt]
+                cycle = [*stack[idx:], nxt]
                 sig = tuple(sorted(cycle[:-1]))
                 if sig not in seen_signatures:
                     seen_signatures.add(sig)

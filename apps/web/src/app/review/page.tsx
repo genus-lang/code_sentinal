@@ -79,11 +79,19 @@ function ReviewInner() {
     };
   }, [searchParams]);
 
+  const patchLoadSeqRef = React.useRef(0);
+  const selectedPatchIdRef = React.useRef("");
+  React.useEffect(() => {
+    selectedPatchIdRef.current = selectedPatchId;
+  }, [selectedPatchId]);
+
   const loadPatches = React.useCallback(
     async (aId: string, preferredPatchId?: string | null) => {
+      const seq = ++patchLoadSeqRef.current;
       setLoading(true);
       try {
         const items = await api.listPatches(aId);
+        if (seq !== patchLoadSeqRef.current) return;
         setPatches(items);
         if (preferredPatchId && items.some((p) => p.id === preferredPatchId)) {
           setSelectedPatchId(preferredPatchId);
@@ -92,13 +100,22 @@ function ReviewInner() {
         } else {
           setSelectedPatchId("");
         }
-      } catch {
+      } catch (err) {
+        if (seq !== patchLoadSeqRef.current) return;
         setPatches([]);
+        setSelectedPatchId("");
+        toast({
+          tone: "error",
+          title: "Could not load patches",
+          description: err instanceof ApiError ? err.message : "Backend API error.",
+        });
       } finally {
-        setLoading(false);
+        if (seq === patchLoadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [],
+    [toast],
   );
 
   React.useEffect(() => {
@@ -118,11 +135,19 @@ function ReviewInner() {
       setDraftCode("");
       return;
     }
+    let active = true;
     setDraftCode(activePatchModifiedCode);
     api
       .getPatchValidationResults(activePatchId)
-      .then(setTestResults)
-      .catch(() => setTestResults([]));
+      .then((rows) => {
+        if (active) setTestResults(rows);
+      })
+      .catch(() => {
+        if (active) setTestResults([]);
+      });
+    return () => {
+      active = false;
+    };
     // Only reset editor & validation report when switching to a different patch ID.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePatchId]);
@@ -154,14 +179,17 @@ function ReviewInner() {
 
   const handleValidate = async () => {
     if (!activePatch) return;
+    const targetId = activePatch.id;
     setValidating(true);
     try {
-      const report = await api.validatePatch(activePatch.id);
-      setLatestReport(report);
-      setTestResults(report.test_results);
+      const report = await api.validatePatch(targetId);
+      if (selectedPatchIdRef.current === targetId) {
+        setLatestReport(report);
+        setTestResults(report.test_results);
+      }
       setPatches((prev) =>
         prev.map((p) =>
-          p.id === activePatch.id
+          p.id === targetId
             ? {
                 ...p,
                 validation_status: report.validation_status,
@@ -188,13 +216,16 @@ function ReviewInner() {
 
   const handleSaveManualEdit = async () => {
     if (!activePatch) return;
+    const targetId = activePatch.id;
     setSavingEdit(true);
     try {
-      const updated = await api.updatePatch(activePatch.id, draftCode);
+      const updated = await api.updatePatch(targetId, draftCode);
       setPatches((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      setEditing(false);
-      setLatestReport(null);
-      setTestResults([]);
+      if (selectedPatchIdRef.current === targetId) {
+        setEditing(false);
+        setLatestReport(null);
+        setTestResults([]);
+      }
       toast({
         tone: updated.syntax_check_passed ? "success" : "error",
         title: updated.syntax_check_passed

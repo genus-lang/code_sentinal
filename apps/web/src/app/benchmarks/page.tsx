@@ -53,11 +53,23 @@ export default function BenchmarksPage() {
         try {
           const latest = await api.getLatestBenchmarkReport();
           if (mounted) setReport(latest);
-        } catch {
-          // no saved report yet
+        } catch (repErr) {
+          if (mounted && repErr instanceof ApiError && repErr.status !== 404) {
+            toast({
+              tone: "error",
+              title: "Could not load saved benchmark report",
+              description: repErr.message,
+            });
+          }
         }
-      } catch {
-        // offline
+      } catch (err) {
+        if (mounted) {
+          toast({
+            tone: "error",
+            title: "Could not load benchmarks",
+            description: err instanceof ApiError ? err.message : "Backend API is unreachable.",
+          });
+        }
       } finally {
         if (mounted) setLoading(false);
       }
@@ -65,7 +77,7 @@ export default function BenchmarksPage() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [toast]);
 
   const handleRunBenchmark = async (name?: string) => {
     const targetName = name ?? report?.benchmark_name ?? benchmarks[0]?.name;

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.config import Settings, get_settings
-from app.sandbox.docker_runner import DockerSandboxRunner
+from app.sandbox.docker_runner import DockerSandboxRunner, copy_repo_safely
 from app.schemas.evaluation import MutantResult, MutationTestReport
 
 _CMP_SWAPS: dict[type[ast.cmpop], tuple[type[ast.cmpop], str]] = {
@@ -183,13 +183,43 @@ class MutationTestingEngine:
         tmp_base = Path(tempfile.mkdtemp(prefix="codesentinel_mutate_"))
         try:
             work_dir = tmp_base / "repo"
-            shutil.copytree(root, work_dir)
+            copy_repo_safely(root, work_dir)
+            probe = self.sandbox.probe_docker()
+
+            # Run baseline unmutated tests first so pre-existing failures/no-tests never score fake 100%.
+            baseline = self.sandbox.run_in_sandbox(work_dir, pytest_cmd, probe_override=probe)
+            sandbox_mode = baseline.sandbox_mode
+            if baseline.sandbox_mode == "unavailable" or baseline.exit_code != 0 or baseline.timed_out:
+                skipped_results = [
+                    MutantResult(
+                        mutant_id=mut.mutant_id,
+                        file_path=mut.file_path,
+                        line=mut.line,
+                        mutation_type=mut.mutation_type,
+                        description=mut.description,
+                        status="SKIPPED",
+                    )
+                    for mut in all_mutants
+                ]
+                return MutationTestReport(
+                    sandbox_mode=sandbox_mode,
+                    total_mutants=len(skipped_results),
+                    killed=0,
+                    survived=0,
+                    errors=0,
+                    skipped=len(skipped_results),
+                    mutation_score=0.0,
+                    mutants=skipped_results,
+                )
+
             for mut in all_mutants:
                 target = (work_dir / mut.file_path).resolve()
-                original_text = target.read_text(encoding="utf-8", errors="ignore")
+                if not target.is_relative_to(work_dir.resolve()) or target.is_symlink():
+                    continue
+                original_bytes = target.read_bytes()
                 try:
                     target.write_text(mut.mutated_source, encoding="utf-8")
-                    res = self.sandbox.run_in_sandbox(work_dir, pytest_cmd)
+                    res = self.sandbox.run_in_sandbox(work_dir, pytest_cmd, probe_override=probe)
                     sandbox_mode = res.sandbox_mode
                     if res.sandbox_mode == "unavailable":
                         status = "SKIPPED"
@@ -200,7 +230,7 @@ class MutationTestingEngine:
                     else:
                         status = "SURVIVED"
                 finally:
-                    target.write_text(original_text, encoding="utf-8")
+                    target.write_bytes(original_bytes)
 
                 results.append(
                     MutantResult(

@@ -36,6 +36,8 @@ def _resolve_ruff_cmd() -> list[str] | None:
             [sys.executable, "-m", "ruff", "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -52,6 +54,8 @@ def _get_tool_version(cmd: list[str]) -> str | None:
             [*cmd, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -132,6 +136,8 @@ def run_ruff(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStatus]
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
         )
@@ -252,6 +258,14 @@ def run_semgrep(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStat
         "--json",
         "--quiet",
         "--no-git-ignore",
+        "--exclude=.git",
+        "--exclude=node_modules",
+        "--exclude=.venv",
+        "--exclude=venv",
+        "--exclude=__pycache__",
+        "--exclude=dist",
+        "--exclude=build",
+        "--exclude=.next",
         "--config",
         "p/default",
         str(repo_root),
@@ -261,6 +275,8 @@ def run_semgrep(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStat
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
             check=False,
         )
@@ -281,6 +297,15 @@ def run_semgrep(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStat
             error=str(exc),
         )
 
+    if proc.returncode not in (0, 1) and not (proc.stdout or "").strip():
+        return [], ToolExecutionStatus(
+            tool="semgrep",
+            available=True,
+            ran=False,
+            version=version,
+            error=(proc.stderr or f"Semgrep exited with code {proc.returncode}").strip()[:250],
+        )
+
     try:
         payload = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError as exc:
@@ -290,6 +315,14 @@ def run_semgrep(repo_root: Path) -> tuple[list[FindingSchema], ToolExecutionStat
             ran=False,
             version=version,
             error=f"Invalid Semgrep JSON output: {exc}",
+        )
+    if not isinstance(payload, dict):
+        return [], ToolExecutionStatus(
+            tool="semgrep",
+            available=True,
+            ran=False,
+            version=version,
+            error="Semgrep returned unexpected non-object JSON.",
         )
 
     findings: list[FindingSchema] = []

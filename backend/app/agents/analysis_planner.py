@@ -27,8 +27,8 @@ def build_analysis_plan(
     has_js_ts = bool(langs & {"javascript", "typescript", "tsx", "jsx"})
     mode = config.scan_mode
 
-    # Effective flags respect scan_mode defaults without overriding explicit user disables.
-    run_bugs = config.enable_bug_detection or config.enable_static_analysis
+    # Respect explicit user disable of bug detection.
+    run_bugs = config.enable_bug_detection
     run_security = config.enable_security_analysis
     run_dead_code = config.enable_dead_code_analysis
     run_ai_audit = config.enable_ai_auditing
@@ -85,9 +85,10 @@ def build_analysis_plan(
             sec_reason_parts.append("Auth/API route surface detected.")
         if profile.has_database_models:
             sec_reason_parts.append("Database models detected (SQLi priority).")
-        if mode == "enterprise":
+        if mode == "enterprise" or config.enable_static_analysis:
             tools_planned.append("gitleaks")
-            sec_reason_parts.append("Enterprise policy enables extended secret scanning.")
+            if mode == "enterprise":
+                sec_reason_parts.append("Enterprise policy enables extended secret scanning.")
         tasks.append(
             PlannedAgentTask(
                 agent="security_agent",

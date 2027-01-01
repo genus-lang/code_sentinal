@@ -544,6 +544,23 @@ def create_pull_request_from_approved_patches(
             detail="Link your GitHub account (or set GITHUB_TOKEN) to create Pull Requests. Use dry_run=true to preview.",
         )
 
+    # Prevent multiple full-file patches targeting the same file from silently overwriting each other.
+    seen_files: set[str] = set()
+    dup_files: list[str] = []
+    for _p, f in rows:
+        norm_path = f.file_path.replace("\\", "/").lstrip("/")
+        if norm_path in seen_files and norm_path not in dup_files:
+            dup_files.append(norm_path)
+        seen_files.add(norm_path)
+    if dup_files:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Multiple approved patches target the same file ({', '.join(dup_files)}). "
+                "Keep only one approved patch per file (or merge manually) before opening a single PR."
+            ),
+        )
+
     client = GitHubClient(token_override=token)
     try:
         base_sha = client.get_branch_sha(owner, repo_name, req.base_branch)
@@ -649,8 +666,10 @@ def _resolve_repo_owner_name(
     req_owner: str | None,
     req_repo: str | None,
 ) -> tuple[str, str]:
-    if req_owner and req_repo:
-        return req_owner.strip(), req_repo.strip()
+    o = (req_owner or "").strip()
+    r = (req_repo or "").strip()
+    if o and r:
+        return o, r
     parsed = parse_owner_repo(repo.repository_url)
     if parsed is None:
         raise HTTPException(
@@ -837,10 +856,15 @@ def auto_fix_and_create_pr(
             detail="Refusing to commit directly to the base branch. Use a separate feature branch.",
         )
 
-    # Reuse an existing syntax-valid patch for this finding, or generate a new one.
+    # Reuse an existing syntax-valid, non-rejected, non-failed patch for this finding, or generate a new one.
     existing_patch = db.scalars(
         select(Patch)
-        .where(Patch.finding_id == finding.id, Patch.syntax_check_passed.is_(True))
+        .where(
+            Patch.finding_id == finding.id,
+            Patch.syntax_check_passed.is_(True),
+            Patch.status != PatchStatus.REJECTED.value,
+            Patch.validation_status != ValidationStatus.FAILED.value,
+        )
         .order_by(Patch.created_at.desc())
     ).first()
 
@@ -867,21 +891,13 @@ def auto_fix_and_create_pr(
             strategy=candidate.strategy,
             syntax_check_passed=True,
             validation_status=ValidationStatus.NOT_TESTED.value,
-            approved_by_user=not req.dry_run,
-            status=PatchStatus.APPROVED.value if not req.dry_run else PatchStatus.PENDING_REVIEW.value,
+            approved_by_user=False,
+            status=PatchStatus.PENDING_REVIEW.value,
         )
         db.add(patch)
         db.flush()
     else:
         patch = existing_patch
-        if not req.dry_run:
-            patch.approved_by_user = True
-            patch.status = PatchStatus.APPROVED.value
-
-    if not req.dry_run:
-        finding.status = "APPROVED_FIX"
-    db.commit()
-    db.refresh(patch)
 
     line_link = _build_github_blob_url(
         owner, repo_name, job.commit_sha or base_branch, finding.file_path, finding.line_start, finding.line_end
@@ -901,6 +917,8 @@ def auto_fix_and_create_pr(
     body = "\n".join(body_lines)
 
     if req.dry_run:
+        db.commit()
+        db.refresh(patch)
         return AutoFixPullRequestResponse(
             dry_run=True,
             owner=owner,
@@ -916,6 +934,7 @@ def auto_fix_and_create_pr(
 
     token = resolve_github_token(db)
     if not token:
+        db.commit()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connect your GitHub account first to open Pull Requests.",
@@ -926,8 +945,10 @@ def auto_fix_and_create_pr(
         base_sha = client.get_branch_sha(owner, repo_name, base_branch)
         try:
             client.create_branch(owner, repo_name, branch_name, base_sha)
-        except GitHubAPIError:
-            # If the branch already exists from a previous attempt, append a short suffix.
+        except GitHubAPIError as exc:
+            if "HTTP 422" not in str(exc):
+                raise
+            # Branch already exists from a previous attempt; retry with a short unique suffix.
             branch_name = f"{branch_name}-{patch.id[:4]}"
             client.create_branch(owner, repo_name, branch_name, base_sha)
 
@@ -950,7 +971,15 @@ def auto_fix_and_create_pr(
             base=base_branch,
         )
     except GitHubAPIError as exc:
+        db.commit()
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    # Mark approved only after GitHub API calls succeed.
+    patch.approved_by_user = True
+    patch.status = PatchStatus.APPROVED.value
+    finding.status = "APPROVED_FIX"
+    db.commit()
+    db.refresh(patch)
 
     return AutoFixPullRequestResponse(
         dry_run=False,
@@ -1000,6 +1029,11 @@ async def handle_github_webhook(
     settings = get_settings()
     secret = settings.github_webhook_secret.strip()
     raw_body = await request.body()
+    if len(raw_body) > 2 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Webhook payload exceeds 2 MB limit.",
+        )
 
     if not verify_webhook_signature(raw_body, x_hub_signature_256, secret):
         raise HTTPException(
@@ -1012,18 +1046,23 @@ async def handle_github_webhook(
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed JSON payload.") from exc
 
-    action = payload.get("action") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Webhook payload must be a JSON object.")
+
+    action = payload.get("action")
     if x_github_event == "ping":
         return WebhookResponse(accepted=True, event="ping", action=action, message="Webhook verified successfully.")
 
     if x_github_event == "pull_request" and action in {"opened", "synchronize", "reopened"}:
-        pr_num = (payload.get("pull_request") or {}).get("number")
-        repo_full = (payload.get("repository") or {}).get("full_name", "unknown")
+        pr_obj = payload.get("pull_request")
+        repo_obj = payload.get("repository")
+        pr_num = pr_obj.get("number") if isinstance(pr_obj, dict) else None
+        repo_full = repo_obj.get("full_name", "unknown") if isinstance(repo_obj, dict) else "unknown"
         return WebhookResponse(
             accepted=True,
             event="pull_request",
             action=action,
-            message=f"Accepted PR #{pr_num} on {repo_full} for automated review.",
+            message=f"Acknowledged PR #{pr_num} on {repo_full}. Trigger POST /api/github/pull-request/review to run review.",
         )
 
     return WebhookResponse(

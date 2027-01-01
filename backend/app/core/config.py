@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,8 +16,8 @@ class Settings(BaseSettings):
 
     app_name: str = "CodeSentinel AI"
     app_env: str = "development"
-    debug: bool = True
-    secret_key: str = ""  # Loaded from SECRET_KEY env var; validated in production.
+    debug: bool = False
+    secret_key: str = ""  # Loaded from SECRET_KEY env var; required in production.
 
     # Defaults to local SQLite for frictionless dev; swap to postgresql+psycopg://... for prod.
     database_url: str = "sqlite:///./storage/codesentinel.db"
@@ -86,6 +87,12 @@ class Settings(BaseSettings):
     @property
     def max_extracted_bytes(self) -> int:
         return self.max_extracted_size_mb * 1024 * 1024
+
+    @model_validator(mode="after")
+    def _validate_production_secrets(self) -> "Settings":
+        if self.app_env.strip().lower() == "production" and not self.secret_key.strip():
+            raise ValueError("SECRET_KEY must be set when APP_ENV=production.")
+        return self
 
     def ensure_dirs(self) -> None:
         self.storage_dir.mkdir(parents=True, exist_ok=True)

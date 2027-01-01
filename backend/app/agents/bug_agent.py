@@ -324,10 +324,21 @@ class _PythonBugVisitor(ast.NodeVisitor):
                 )
                 break
 
-        # C. Unchecked division by a parameter (e.g., `def divide(a, b): return a / b`)
-        param_names = {a.arg for a in node.args.args if a.arg not in {"self", "cls"}}
+        # C. Unchecked division by a parameter (e.g., `def divide(a, b): return a / b`) — current scope only!
+        param_names = {
+            a.arg
+            for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            if a.arg not in {"self", "cls"}
+        }
         guarded_vars = _collect_zero_guarded_vars(node)
-        for child in ast.walk(node):
+        def _iter_same_scope(parent: ast.AST):
+            for ch in ast.iter_child_nodes(parent):
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                yield ch
+                yield from _iter_same_scope(ch)
+
+        for child in _iter_same_scope(node):
             if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                 if isinstance(child.right, ast.Constant) and child.right.value == 0:
                     self._add(
@@ -345,6 +356,11 @@ class _PythonBugVisitor(ast.NodeVisitor):
                     and isinstance(child.right, ast.Name)
                     and child.right.id in param_names
                     and child.right.id not in guarded_vars
+                    and not (
+                        isinstance(child.op, ast.Div)
+                        and any(tok in child.right.id.lower() for tok in ("path", "dir", "file", "name", "folder"))
+                    )
+                    and not (isinstance(child.op, ast.Mod) and isinstance(child.left, ast.Constant) and isinstance(child.left.value, str))
                 ):
                     denom = child.right.id
                     self._add(
@@ -546,12 +562,14 @@ class _PythonBugVisitor(ast.NodeVisitor):
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
             inner = node.func.value
             if isinstance(inner.func, ast.Attribute) and inner.func.attr == "get":
-                # Skip safe calls with a non-None literal default like `.get("k", "").upper()`
+                receiver = ast.unparse(inner.func.value).lower().rsplit(".", 1)[-1]
+                is_http_client = receiver in {"requests", "httpx", "client", "session", "self_client", "api", "http"}
+                # Skip HTTP `.get(url)` calls and safe calls with a non-None literal default like `.get("k", "").upper()`
                 has_safe_default = (
                     len(inner.args) >= 2
                     and not (isinstance(inner.args[1], ast.Constant) and inner.args[1].value is None)
                 )
-                if not has_safe_default:
+                if not is_http_client and not has_safe_default:
                     self._add(
                         node,
                         FindingCategory.BUG,
@@ -589,7 +607,7 @@ class _PythonBugVisitor(ast.NodeVisitor):
                 and isinstance(val.func.value, ast.Name)
             ):
                 dict_var = val.func.value.id
-                if f"{dict_var} = request.get_json" in self._current_func_source and f"isinstance({dict_var}, dict)" not in self._current_func_source:
+                if f"{dict_var.lower()} = request.get_json" in self._current_func_source and f"isinstance({dict_var.lower()}, dict)" not in self._current_func_source:
                     self._add(
                         node,
                         FindingCategory.BUG,
@@ -629,6 +647,9 @@ class _PythonBugVisitor(ast.NodeVisitor):
         self._loop_depth -= 1
 
     def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        is_outer = self._loop_depth == 0
+        if is_outer:
+            self._outer_loop_line = node.lineno
         self._loop_depth += 1
         self.generic_visit(node)
         self._loop_depth -= 1
@@ -890,13 +911,16 @@ def _collect_zero_guarded_vars(func_node: ast.FunctionDef | ast.AsyncFunctionDef
     for node in ast.walk(func_node):
         if isinstance(node, (ast.If, ast.IfExp, ast.Assert)):
             for sub in ast.walk(node.test):
-                if isinstance(sub, ast.Compare):
-                    right_is_zero = any(
-                        isinstance(c, ast.Constant) and c.value in (0, 0.0)
-                        for c in sub.comparators
-                    )
-                    if right_is_zero and isinstance(sub.left, ast.Name):
-                        guarded.add(sub.left.id)
+                if isinstance(sub, ast.Compare) and len(sub.ops) == 1 and len(sub.comparators) == 1:
+                    op = sub.ops[0]
+                    # Only equality/inequality or strict `> 0` guarantee non-zero (not `< 0` alone!).
+                    if isinstance(op, (ast.Eq, ast.NotEq, ast.Gt, ast.Is, ast.IsNot)):
+                        if isinstance(sub.comparators[0], ast.Constant) and sub.comparators[0].value in (0, 0.0) and isinstance(sub.left, ast.Name):
+                            guarded.add(sub.left.id)
+                        elif isinstance(sub.left, ast.Constant) and sub.left.value in (0, 0.0) and isinstance(sub.comparators[0], ast.Name):
+                            guarded.add(sub.comparators[0].id)
                 elif isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.Not) and isinstance(sub.operand, ast.Name):
                     guarded.add(sub.operand.id)
+                elif isinstance(sub, ast.Name) and node.test is sub:
+                    guarded.add(sub.id)
     return guarded
